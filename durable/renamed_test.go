@@ -11,6 +11,7 @@ import (
 	"github.com/urmzd/humagen-sdk/durable"
 	"github.com/urmzd/humagen-sdk/durable/ledger"
 	"github.com/urmzd/humagen-sdk/durable/queue"
+	"github.com/urmzd/humagen-sdk/durable/replay"
 	"github.com/urmzd/humagen-sdk/durable/run"
 )
 
@@ -59,7 +60,8 @@ func TestStepRenamed_ReplaysTheLegacyRecord(t *testing.T) {
 			t.Fatalf("attempt %d: first=%d second=%d calls=%d, want 1, 2, 2", attempt, first, second, calls)
 		}
 	}
-	if got, want := recordKeys(t, lgr, "r1"), []string{"new#0", "old#0"}; !slices.Equal(got, want) {
+	// Call 2 takes occurrence 1 under either name.
+	if got, want := recordKeys(t, lgr, "r1"), []string{"new#1", "old#0"}; !slices.Equal(got, want) {
 		t.Fatalf("records = %v, want %v", got, want)
 	}
 }
@@ -179,5 +181,123 @@ func TestRenamed_FirstRecordWins(t *testing.T) {
 				t.Fatalf("after a late record, replayed %q, want the first record", got)
 			}
 		})
+	}
+}
+
+// An event awaited twice and signaled once under both names: the first
+// wait reads it and the second parks. Both names share one occurrence
+// number, so the second wait does not read the first's duplicate.
+func TestEventRenamed_DuplicateSignalServesOneWait(t *testing.T) {
+	lgr := ledger.NewMemory()
+	q := queue.NewMemory()
+	c := durable.New(lgr, q)
+	newRun(t, lgr, "r1")
+	for _, name := range []string{"new", "old"} {
+		if err := c.Signal(context.Background(), "r1", name, "first"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var first string
+	err := inRun(t, lgr, q, "r1", 1, func(ctx context.Context) error {
+		var err error
+		if first, err = durable.EventRenamed[string](ctx, "old", "new"); err != nil {
+			return err
+		}
+		_, err = durable.EventRenamed[string](ctx, "old", "new")
+		return err
+	})
+	if first != "first" || !errors.Is(err, run.ErrParked) {
+		t.Fatalf("first = %q, second err = %v; want the second wait to park", first, err)
+	}
+}
+
+// Two calls of a renamed step recorded by two releases: call 1 by the next
+// release under the new name, call 2 by this release under the old one.
+// Each call keeps its own occurrence number, so a replay returns each
+// call's own output even when the hosts' clocks disagree.
+func TestStepRenamed_CallsKeepTheirOwnRecordsAcrossReleases(t *testing.T) {
+	lgr := ledger.NewMemory()
+	newRun(t, lgr, "r1")
+	step := func(ctx context.Context, name, alias, out string) (string, error) {
+		return durable.StepRenamed(ctx, name, alias, func(context.Context) (string, error) { return out, nil })
+	}
+	// The next release writes the new name and runs call 1.
+	if err := inRun(t, lgr, nil, "r1", 1, func(ctx context.Context) error {
+		_, err := step(ctx, "new", "old", "call1")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// This release writes the old name, replays call 1 and runs call 2.
+	if err := inRun(t, lgr, nil, "r1", 2, func(ctx context.Context) error {
+		if _, err := step(ctx, "old", "new", "wrong"); err != nil {
+			return err
+		}
+		_, err := step(ctx, "old", "new", "call2")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := recordKeys(t, lgr, "r1"), []string{"new#0", "old#1"}; !slices.Equal(got, want) {
+		t.Fatalf("records = %v, want %v: one occurrence number per call", got, want)
+	}
+
+	// The same keys with call 2 stamped before call 1, as a host whose
+	// clock runs behind would write them.
+	skewed := ledger.NewMemory()
+	if err := skewed.Accept(context.Background(), run.Run{ID: "r1", Name: "wf", Status: run.StatusPending, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, r := range []struct {
+		key, name, out string
+		at             time.Time
+	}{{"new#0", "new", "call1", t0}, {"old#1", "old", "call2", t0.Add(-time.Second)}} {
+		out, _ := json.Marshal(r.out)
+		if _, err := skewed.Record(context.Background(), run.Record{RunID: "r1", Key: r.key, Kind: run.KindStep, Name: r.name,
+			Codec: run.JSONCodec{}.ContentType(), Status: run.RecordOK, Output: out, RecordedAt: r.at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, release := range [][2]string{{"old", "new"}, {"new", "old"}} {
+		var a, b string
+		if err := inRun(t, skewed, nil, "r1", 3, func(ctx context.Context) error {
+			var err error
+			if a, err = step(ctx, release[0], release[1], "ran"); err != nil {
+				return err
+			}
+			b, err = step(ctx, release[0], release[1], "ran")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if a != "call1" || b != "call2" {
+			t.Fatalf("writing %s: replayed %q, %q; want call1, call2", release[0], a, b)
+		}
+	}
+}
+
+// The other name's record for a call is a duplicate, not a removed call:
+// the frame does not report it unconsumed, so the worker does not warn.
+func TestRenamed_DuplicateIsNotUnconsumed(t *testing.T) {
+	lgr := ledger.NewMemory()
+	q := queue.NewMemory()
+	c := durable.New(lgr, q)
+	newRun(t, lgr, "r1")
+	for _, name := range []string{"new", "old"} {
+		if err := c.Signal(context.Background(), "r1", name, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, records, err := lgr.Load(context.Background(), "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := replay.NewFrame("r1", 1, lgr, run.JSONCodec{}, records, nil)
+	if _, err := durable.EventRenamed[string](replay.WithFrame(context.Background(), f), "old", "new"); err != nil {
+		t.Fatal(err)
+	}
+	if keys := f.Unconsumed(); len(keys) != 0 {
+		t.Fatalf("unconsumed = %v, want none", keys)
 	}
 }

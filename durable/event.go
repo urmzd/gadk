@@ -40,11 +40,16 @@ func Event[O any](ctx context.Context, name string) (O, error) {
 }
 
 // EventRenamed is Event for an event known by two names while it is
-// renamed. It reads the record under name or alias, whichever the run
-// recorded first: a record that arrives later under the other name never
-// changes what a replay reads. With neither, it waits on name, and a signal
-// under either name resumes the run. During a rename, signal both names
-// until no process waits on only one; see StepRenamed for the two releases.
+// renamed. Each wait takes one occurrence number shared by both names, and
+// reads the record under name or alias, whichever the run recorded first:
+// a record that arrives later under the other name never changes what a
+// replay reads. With neither, it waits on name, and a signal under either
+// name resumes the run. See replay.Frame.Renamed.
+//
+// During a rename, signal both names until no process waits on only one.
+// Client.Signal counts occurrences per name, so give a renamed event a name
+// awaited once per run, as AwaitBatch does with the job ID; see StepRenamed
+// for the two releases.
 func EventRenamed[O any](ctx context.Context, name, alias string) (O, error) {
 	return Event[O](ctx, recordedName(ctx, run.KindEvent, name, alias))
 }

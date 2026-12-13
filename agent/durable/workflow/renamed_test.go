@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -18,20 +19,39 @@ import (
 	"github.com/urmzd/humagen-sdk/internal/must"
 )
 
-// A run started after the Humagen rename records DefaultWorkflow.
-func TestDefaultWorkflowRecordsTheNewName(t *testing.T) {
+// This release records a run of DefaultWorkflow under LegacyDefaultWorkflow,
+// the one name a worker of an older release knows, and serves both names.
+// Start accepts a run the next release recorded under DefaultWorkflow.
+func TestDefaultWorkflowWritesTheLegacyNameThisRelease(t *testing.T) {
 	ctx := testContext(t)
 	e := newEngine()
 	wf := e.Register("", func(string) *agent.Agent { return nil })
-	if err := e.Start(ctx, wf, "run-1", []types.Message{types.UserMsg(types.Text("hi"))}); err != nil {
+	input := []types.Message{types.UserMsg(types.Text("hi"))}
+	if err := e.Start(ctx, wf, "run-1", input); err != nil {
 		t.Fatal(err)
 	}
 	r, err := e.getRun(ctx, "run-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Name != DefaultWorkflow {
-		t.Fatalf("run workflow = %q, want %q", r.Name, DefaultWorkflow)
+	if r.Name != LegacyDefaultWorkflow {
+		t.Fatalf("run workflow = %q, want %q", r.Name, LegacyDefaultWorkflow)
+	}
+	for _, name := range []string{DefaultWorkflow, LegacyDefaultWorkflow} {
+		if _, ok := e.registry.Lookup(name); !ok {
+			t.Fatalf("%s is not registered", name)
+		}
+	}
+	raw, _, err := normalize(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, _ := json.Marshal(runInput{Messages: raw})
+	if err := e.lgr.Accept(ctx, run.Run{ID: "run-2", Name: DefaultWorkflow, Input: in, Status: run.StatusPending, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(ctx, wf, "run-2", input); err != nil {
+		t.Fatalf("a run recorded under %s: %v", DefaultWorkflow, err)
 	}
 }
 
@@ -87,26 +107,31 @@ func (f *batchFixture) waitForOwner(t *testing.T, ctx context.Context) {
 	}
 }
 
-// toLegacy rewrites records AwaitBatch wrote to the names the release
-// before the Humagen rename wrote: the same records under the legacy names.
+// renamed returns the run's records with their names rewritten by r: the
+// same history as a release that records the other names would write.
 // keep selects the records to carry over.
-func toLegacy(t *testing.T, lgr ledger.Ledger, keep func(run.Record) bool) []run.Record {
+func renamed(t *testing.T, lgr ledger.Ledger, r *strings.Replacer, keep func(run.Record) bool) []run.Record {
 	t.Helper()
 	_, records, err := lgr.Load(context.Background(), "run-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := strings.NewReplacer(batchSubmit, legacyBatchSubmit, batchResults, legacyBatchResults, batchEvent, legacyBatchEvent)
 	var out []run.Record
-	for _, r := range records {
-		if !keep(r) {
+	for _, rec := range records {
+		if !keep(rec) {
 			continue
 		}
-		r.Key, r.Name = legacy.Replace(r.Key), legacy.Replace(r.Name)
-		out = append(out, r)
+		rec.Key, rec.Name = r.Replace(rec.Key), r.Replace(rec.Name)
+		out = append(out, rec)
 	}
 	return out
 }
+
+// toNext maps the names this release records to those the next release
+// records.
+var toNext = strings.NewReplacer(legacyBatchSubmit, batchSubmit, legacyBatchResults, batchResults, legacyBatchEvent, batchEvent)
+
+func all(run.Record) bool { return true }
 
 func recordNames(t *testing.T, lgr ledger.Ledger) []string {
 	t.Helper()
@@ -122,9 +147,9 @@ func recordNames(t *testing.T, lgr ledger.Ledger) []string {
 	return keys
 }
 
-// startLegacy starts run-1 on a new engine whose ledger holds records, the
-// history of a run recorded before the Humagen rename, and a worker.
-func startLegacy(t *testing.T, ctx context.Context, f *batchFixture, records []run.Record) (*Engine, *dt.Handle[[]string]) {
+// startWith starts run-1 on a new engine of this release whose ledger
+// holds records, a history another release recorded, and a worker.
+func startWith(t *testing.T, ctx context.Context, f *batchFixture, records []run.Record) (*Engine, *dt.Handle[[]string]) {
 	t.Helper()
 	e := newEngine()
 	wf := f.register(e)
@@ -144,14 +169,10 @@ func startLegacy(t *testing.T, ctx context.Context, f *batchFixture, records []r
 	return e, h
 }
 
-// TestAwaitBatchReplaysLegacyNames resumes a run whose history the release
-// before the Humagen rename recorded: the submit, the job's end and the
-// results under the legacy names. Nothing runs again.
-func TestAwaitBatchReplaysLegacyNames(t *testing.T) {
-	ctx := testContext(t)
-	f := newBatchFixture(t)
-
-	// Record a complete history under the current names.
+// recordComplete runs the fixture's AwaitBatch to its end on a fresh engine
+// of this release and returns that engine and the results.
+func recordComplete(t *testing.T, ctx context.Context, f *batchFixture) (*Engine, []string) {
+	t.Helper()
 	first := newEngine()
 	wf := f.register(first)
 	startWorker(t, first)
@@ -164,46 +185,92 @@ func TestAwaitBatchReplaysLegacyNames(t *testing.T) {
 	defer stop()
 	go func() { _ = first.WatchBatches(watchCtx, f.jobs, 5*time.Millisecond) }()
 	close(f.model.release)
-	want, err := h.Result(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop()
-
-	legacy := toLegacy(t, first.lgr, func(run.Record) bool { return true })
-	e, h := startLegacy(t, ctx, f, legacy)
-	f.bodies.Store(0)
 	got, err := h.Result(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("results = %v, want %v", got, want)
+	return first, got
+}
+
+// TestAwaitBatchWritesTheLegacyNamesThisRelease checks what this release
+// records: the legacy step names, which a worker of an older release
+// replays, and the job's end under both event names, so a worker of an
+// older release waiting on the legacy one wakes.
+func TestAwaitBatchWritesTheLegacyNamesThisRelease(t *testing.T) {
+	ctx := testContext(t)
+	f := newBatchFixture(t)
+	first, _ := recordComplete(t, ctx, f)
+	keys := recordNames(t, first.lgr)
+	for _, want := range []string{legacyBatchSubmit + "job-1#0", legacyBatchResults + "job-1#0", "event:" + legacyBatchEvent + "job-1#0", "event:" + batchEvent + "job-1#0"} {
+		if !slices.Contains(keys, want) {
+			t.Fatalf("records = %v, want %s among them", keys, want)
+		}
 	}
-	if n := f.vendor.submits.Load(); n != 1 {
-		t.Fatalf("vendor submits = %d, want 1: the legacy submit replays", n)
-	}
-	if n := f.model.calls.Load(); n != 2 {
-		t.Fatalf("model calls = %d, want 2: the legacy results replay", n)
-	}
-	if n := f.bodies.Load(); n != 1 {
-		t.Fatalf("workflow bodies = %d, want 1: the legacy event is read, no park", n)
-	}
-	wantKeys := []string{"event:" + legacyBatchEvent + "job-1#0", legacyBatchResults + "job-1#0", legacyBatchSubmit + "job-1#0"}
-	slices.Sort(wantKeys)
-	if keys := recordNames(t, e.lgr); !slices.Equal(keys, wantKeys) {
-		t.Fatalf("records = %v, want %v: nothing is recorded again", keys, wantKeys)
+	for _, k := range keys {
+		if strings.HasPrefix(k, batchSubmit) || strings.HasPrefix(k, batchResults) {
+			t.Fatalf("records = %v: this release records no new step name", keys)
+		}
 	}
 }
 
-// TestAwaitBatchResumesLegacyParkedRun resumes a run the release before the
-// Humagen rename left parked: its submit is recorded under the legacy name,
-// and its job ends after the upgrade, signaled under the new name.
-func TestAwaitBatchResumesLegacyParkedRun(t *testing.T) {
+// TestAwaitBatchReplaysEitherNames resumes a complete history on a new
+// engine of this release: as this release records it, as an older release
+// recorded it (legacy names, the legacy event only) and as the next release
+// records it (new names, the new event only). Nothing runs or records again.
+func TestAwaitBatchReplaysEitherNames(t *testing.T) {
+	oneEvent := func(r run.Record) bool { return !strings.HasPrefix(r.Name, batchEvent) }
+	for _, c := range []struct {
+		name   string
+		rename *strings.Replacer
+		keep   func(run.Record) bool
+	}{
+		{"this release", strings.NewReplacer(), all},
+		{"older release", strings.NewReplacer(), oneEvent},
+		{"next release", toNext, oneEvent},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := testContext(t)
+			f := newBatchFixture(t)
+			first, want := recordComplete(t, ctx, f)
+			history := renamed(t, first.lgr, c.rename, c.keep)
+			wantKeys := make([]string, 0, len(history))
+			for _, r := range history {
+				wantKeys = append(wantKeys, r.Key)
+			}
+			slices.Sort(wantKeys)
+
+			e, h := startWith(t, ctx, f, history)
+			f.bodies.Store(0)
+			got, err := h.Result(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("results = %v, want %v", got, want)
+			}
+			if n := f.vendor.submits.Load(); n != 1 {
+				t.Fatalf("vendor submits = %d, want 1: the recorded submit replays", n)
+			}
+			if n := f.model.calls.Load(); n != 2 {
+				t.Fatalf("model calls = %d, want 2: the recorded results replay", n)
+			}
+			if n := f.bodies.Load(); n != 1 {
+				t.Fatalf("workflow bodies = %d, want 1: the recorded event is read, no park", n)
+			}
+			if keys := recordNames(t, e.lgr); !slices.Equal(keys, wantKeys) {
+				t.Fatalf("records = %v, want %v: nothing is recorded again", keys, wantKeys)
+			}
+		})
+	}
+}
+
+// TestAwaitBatchResumesNextReleaseParkedRun resumes a run the next release
+// left parked, its submit recorded under the new name, on this release.
+func TestAwaitBatchResumesNextReleaseParkedRun(t *testing.T) {
 	ctx := testContext(t)
 	f := newBatchFixture(t)
 
-	// Submit and park under the current names, and stop there.
+	// Submit and park, and stop there.
 	first := newEngine()
 	wf := f.register(first)
 	startWorker(t, first)
@@ -212,11 +279,11 @@ func TestAwaitBatchResumesLegacyParkedRun(t *testing.T) {
 	}
 	f.waitForOwner(t, ctx)
 
-	legacy := toLegacy(t, first.lgr, func(r run.Record) bool { return strings.HasPrefix(r.Name, batchSubmit) })
-	if len(legacy) != 1 {
-		t.Fatalf("submit records = %d, want 1", len(legacy))
+	parked := renamed(t, first.lgr, toNext, func(r run.Record) bool { return strings.HasPrefix(r.Name, legacyBatchSubmit) })
+	if len(parked) != 1 {
+		t.Fatalf("submit records = %d, want 1", len(parked))
 	}
-	e, h := startLegacy(t, ctx, f, legacy)
+	e, h := startWith(t, ctx, f, parked)
 	watchCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	go func() { _ = e.WatchBatches(watchCtx, f.jobs, 5*time.Millisecond) }()
@@ -231,12 +298,10 @@ func TestAwaitBatchResumesLegacyParkedRun(t *testing.T) {
 		t.Fatalf("results = %v", got)
 	}
 	if n := f.vendor.submits.Load(); n != 1 {
-		t.Fatalf("vendor submits = %d, want 1: the legacy submit replays", n)
+		t.Fatalf("vendor submits = %d, want 1: the next release's submit replays", n)
 	}
-	names := recordNames(t, e.lgr)
-	want := []string{"event:" + batchEvent + "job-1#0", batchResults + "job-1#0", legacyBatchSubmit + "job-1#0"}
-	slices.Sort(want)
-	if !slices.Equal(names, want) {
-		t.Fatalf("records = %v, want %v", names, want)
+	keys := recordNames(t, e.lgr)
+	if !slices.Contains(keys, batchSubmit+"job-1#0") || slices.Contains(keys, legacyBatchSubmit+"job-1#0") || !slices.Contains(keys, legacyBatchResults+"job-1#0") {
+		t.Fatalf("records = %v, want the new submit replayed and the results recorded under the legacy name", keys)
 	}
 }

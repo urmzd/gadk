@@ -13,13 +13,23 @@ import (
 	"github.com/urmzd/humagen-sdk/agent/types"
 )
 
-// BatchEvent is the event a batch job's end is signaled on.
+// BatchEvent is the event a batch job's end is signaled on. In this
+// release WatchBatches also signals the event's legacy name, which workers
+// of an older release wait on.
 func BatchEvent(jobID string) string { return batchEvent + jobID }
 
-// The names AwaitBatch records under, each followed by the job ID. Runs
-// recorded before the Humagen rename hold the legacy names, which AwaitBatch
-// still replays (durable.StepRenamed, durable.EventRenamed). Remove them once
-// no run recorded before the rename can resume.
+// The names AwaitBatch records under and reads, each followed by the job
+// ID. A rename takes two releases (durable.StepRenamed). This one records
+// the legacy names, so workers of an older release replay its runs, and
+// replays the new names, which the next release records. The next release
+// swaps the write names to the new ones.
+const (
+	writeBatchSubmit  = legacyBatchSubmit
+	readBatchSubmit   = batchSubmit
+	writeBatchResults = legacyBatchResults
+	readBatchResults  = batchResults
+)
+
 const (
 	batchEvent         = "humagen.batch:"
 	batchSubmit        = "humagen.batch.submit:"
@@ -48,7 +58,7 @@ func (e *Engine) AwaitBatch(ctx context.Context, jobs *batch.Runner, jobID strin
 	if !ok {
 		return nil, errors.New("AwaitBatch called outside a durable run")
 	}
-	if _, err := dt.StepRenamed(ctx, batchSubmit+jobID, legacyBatchSubmit+jobID, func(ctx context.Context) (string, error) {
+	if _, err := dt.StepRenamed(ctx, writeBatchSubmit+jobID, readBatchSubmit+jobID, func(ctx context.Context) (string, error) {
 		if _, err := jobs.Submit(ctx, jobID, reqs); err != nil {
 			if errors.Is(err, batch.ErrIndeterminate) {
 				return "", fmt.Errorf("%w: %w", ErrIndeterminate, err)
@@ -63,14 +73,14 @@ func (e *Engine) AwaitBatch(ctx context.Context, jobs *batch.Runner, jobID strin
 			return string(job.State), nil
 		}
 		// Already ended: no watcher will see it end, so wake the run here.
-		return string(job.State), e.client.Signal(ctx, info.RunID, BatchEvent(jobID), job.Status)
+		return string(job.State), e.signalBatch(ctx, info.RunID, jobID, job.Status)
 	}); err != nil {
 		return nil, err
 	}
-	if _, err := dt.EventRenamed[types.BatchStatus](ctx, BatchEvent(jobID), legacyBatchEvent+jobID); err != nil {
+	if _, err := dt.EventRenamed[types.BatchStatus](ctx, legacyBatchEvent+jobID, BatchEvent(jobID)); err != nil {
 		return nil, err
 	}
-	raw, err := dt.StepRenamed(ctx, batchResults+jobID, legacyBatchResults+jobID, func(ctx context.Context) ([]byte, error) {
+	raw, err := dt.StepRenamed(ctx, writeBatchResults+jobID, readBatchResults+jobID, func(ctx context.Context) ([]byte, error) {
 		results, err := jobs.Collect(ctx, jobID, reqs)
 		if err != nil {
 			return nil, err
@@ -131,6 +141,16 @@ func (e *Engine) WatchBatches(ctx context.Context, jobs *batch.Runner, every tim
 		if j.Owner == "" {
 			return
 		}
-		_ = e.client.Signal(ctx, j.Owner, BatchEvent(j.ID), j.Status)
+		_ = e.signalBatch(ctx, j.Owner, j.ID, j.Status)
 	})
+}
+
+// signalBatch wakes runID on job jobID's end under both of its event's
+// names: a worker of an older release waits on the legacy one. The run
+// reads whichever was recorded first. The next release signals only
+// BatchEvent.
+func (e *Engine) signalBatch(ctx context.Context, runID, jobID string, st types.BatchStatus) error {
+	return errors.Join(
+		e.client.Signal(ctx, runID, BatchEvent(jobID), st),
+		e.client.Signal(ctx, runID, legacyBatchEvent+jobID, st))
 }

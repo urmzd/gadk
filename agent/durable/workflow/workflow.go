@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	dt "github.com/urmzd/humagen-sdk/durable"
@@ -59,10 +60,15 @@ var (
 const DefaultWorkflow = "humagen.agent.run"
 
 // LegacyDefaultWorkflow is the name DefaultWorkflow had before the Humagen
-// rename. Runs recorded before it carry this name, so Register also serves
-// it for DefaultWorkflow and Start accepts it. New runs record
-// DefaultWorkflow.
+// rename. Register serves DefaultWorkflow under both names, and Start
+// accepts a run recorded under either. This release still records new runs
+// under LegacyDefaultWorkflow, so a worker of an older release, which knows
+// only that name, can run them. The next release records DefaultWorkflow.
 const LegacyDefaultWorkflow = "saige.agent.run"
+
+// writeDefaultWorkflow is the name Start records a run of DefaultWorkflow
+// under. The next release sets it to DefaultWorkflow.
+const writeDefaultWorkflow = LegacyDefaultWorkflow
 
 // Factory returns a fresh agent, tree and budget for one execution of a run.
 // It is called on the first execution and again on every replay, so it must
@@ -107,13 +113,14 @@ func (e *Engine) Worker(opts ...worker.Option) *worker.Worker {
 
 // Workflow is a registered agent workflow.
 type Workflow struct {
+	// fn is registered under the name Start records runs under.
 	fn *dt.ActivityFn[runInput, runOutput]
-	// legacy is the name runs of this workflow were recorded under before
-	// a rename, or empty.
-	legacy string
+	// names are every name its runs may be recorded under.
+	names []string
 }
 
-// Name returns the registered workflow name.
+// Name returns the name Start records runs under: the registered name, or
+// for DefaultWorkflow, LegacyDefaultWorkflow in this release.
 func (w *Workflow) Name() string { return w.fn.Name() }
 
 // runInput is the serialized workflow input. Messages is a durablecodec
@@ -132,8 +139,8 @@ type runOutput struct {
 // Register every workflow before starting workers. The name is the
 // compatibility contract for recorded runs: give a workflow whose recorded
 // steps would no longer replay a new name. Registering a name twice panics.
-// DefaultWorkflow is also registered as LegacyDefaultWorkflow, so a run
-// recorded before the Humagen rename resumes.
+// DefaultWorkflow is registered under LegacyDefaultWorkflow too, so a run
+// recorded under either name resumes on any worker of this release.
 func (e *Engine) Register(name string, factory Factory) *Workflow {
 	if name == "" {
 		name = DefaultWorkflow
@@ -141,10 +148,15 @@ func (e *Engine) Register(name string, factory Factory) *Workflow {
 	body := func(ctx context.Context, in runInput) (runOutput, error) {
 		return e.execute(ctx, factory, in)
 	}
-	w := &Workflow{fn: dt.ActivityIn(e.registry, name, body)}
-	if name == DefaultWorkflow {
-		dt.ActivityIn(e.registry, LegacyDefaultWorkflow, body)
-		w.legacy = LegacyDefaultWorkflow
+	if name != DefaultWorkflow {
+		return &Workflow{fn: dt.ActivityIn(e.registry, name, body), names: []string{name}}
+	}
+	w := &Workflow{names: []string{DefaultWorkflow, LegacyDefaultWorkflow}}
+	for _, n := range w.names {
+		fn := dt.ActivityIn(e.registry, n, body)
+		if n == writeDefaultWorkflow {
+			w.fn = fn
+		}
 	}
 	return w
 }
@@ -219,7 +231,7 @@ func (e *Engine) Start(ctx context.Context, w *Workflow, id string, input []type
 	if err != nil {
 		return err
 	}
-	if stored.Name != w.Name() && (w.legacy == "" || stored.Name != w.legacy) {
+	if !slices.Contains(w.names, stored.Name) {
 		return fmt.Errorf("%w: run %s belongs to workflow %s", ErrConflict, id, stored.Name)
 	}
 	var in runInput

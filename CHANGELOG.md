@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 0.81.1 -->
+## 0.81.1 (2026-12-13)
+
+### Bug Fixes
+
+- **runtime**: verify pinned policies against their current content (#273) ([c3896b3](https://github.com/urmzd/humagen-sdk/commit/c3896b348718d34854a2d7f4df902b081c2343c4))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.81.0...v0.81.1)
+
+
 <!-- sr:release 0.81.0 -->
 ## 0.81.0 (2026-12-11)
 

@@ -23,7 +23,7 @@ The layering is CLI, then server, then SDK. The CLI is [urmzd/humagen-cli](https
 | Before | After | Old value still read? |
 | --- | --- | --- |
 | `<name>.saige.yml` profile suffix (`definition.ProfileSuffix`) | `<name>.humagen.yml` | No. Rename the file. |
-| `apiVersion: saige/v1` in agent definitions (`definition.APIVersion`) | `humagen/v1` | Yes (`definition.LegacyAPIVersion`). It reads as `humagen/v1`. Writers still emit `saige/v1` for one release (`definition.WriteAPIVersion`), so older processes read what newer ones write. |
+| `apiVersion: saige/v1` in agent definitions (`definition.APIVersion`) | `humagen/v1` | Yes (`definition.LegacyAPIVersion`). It reads as `humagen/v1`. Writers emit `humagen/v1` (`definition.WriteAPIVersion`); v0.80.0 still wrote `saige/v1`. Every release from v0.80.0 reads `humagen/v1`, so do not roll an application that stores definitions back to an earlier SDK. |
 | `apiVersion: saige/v1alpha1` in profiles (`definition.ProfileAPIVersion`) | `humagen/v1alpha1` | Yes (`definition.LegacyProfileAPIVersion`). |
 | `saige-artifact://` URIs (`types.ArtifactScheme`, `workspace.URIScheme`) | `humagen-artifact://` | Yes (`types.LegacyArtifactScheme`, `workspace.LegacyURIScheme`). Only the new scheme is written, so a process on an older SDK cannot read media refs a newer one stored: after an upgrade, roll forward rather than back. |
 | `Saige-Wire-Version` header | `Humagen-Wire-Version` | A server that speaks the wire format should accept both. |
@@ -40,18 +40,26 @@ The layering is CLI, then server, then SDK. The CLI is [urmzd/humagen-cli](https
 | `event.UsageCall.SaigeAccountingID` (Go field) | `event.UsageCall.CallID` | The JSON name `saige_accounting_id` is unchanged. |
 | Import alias `saigetypes` | `sdktypes` | Not applicable. |
 | `bench/saige` module | `bench/humagen` | Not applicable. |
+| Durable workflow `saige.agent.run` (`workflow.DefaultWorkflow`) | `humagen.agent.run` | Yes (`workflow.LegacyDefaultWorkflow`). `Register` serves both names for the default workflow and `Start` accepts a run recorded under the old one. New runs record the new name. |
+| Durable batch steps `saige.batch.submit:<job>` and `saige.batch.results:<job>`, and the event `saige.batch:<job>` | `humagen.batch.submit:<job>`, `humagen.batch.results:<job>`, `humagen.batch:<job>` | Yes. `AwaitBatch` replays a step or event a run recorded under the old name (`durable.StepRenamed`, `durable.EventRenamed`), so it does not run again. New records use the new names, and watchers signal the new event. |
+| Notifier channel `saige.batch` (`batch.DefaultChannel`) | `humagen.batch` | Yes (`batch.LegacyChannel`). A runner on the default channel also listens on the old one. It publishes only on the new one. |
+| Notifier channel `saige.durable.local` (`local.SignalChannel`) | `humagen.durable.local` | Yes (`local.LegacySignalChannel`). `Await` also listens on the old one. The engine announces only on the new one, so a waiter on an older release misses those announcements: upgrade every process that shares a run directory. |
+| Notifier channel `saige.eval.online` (`online.DefaultChannel`) | `humagen.eval.online` | Yes (`online.LegacyChannel`). `Watch` on the default channel also listens on the old one. `Announce` publishes on the new one. |
+| Memory file header `<!-- saige-memory ` | `<!-- humagen-memory ` | Yes. `FileStore` reads both and writes the new one. A process on an older release reads a new file as a plain semantic memory. |
+| Vendor batch metadata `saige_key` (Google) and `saige_tag` (OpenAI) | `humagen_key` and `humagen_tag` | Yes. Results of a Google batch and `FindBatch` on OpenAI read both. New batches carry only the new key. |
+| Session ID hash domain `fiber/session/v1` (changed to `orchestration/session/v1` on 2026-12-04) | `orchestration/session/v1` | Yes (`session.Key.LegacyID`). `Memory.Open` and `Postgres.Open` return a session stored under its key's legacy ID when there is none under the new ID. New sessions get the new ID. A host with its own session store does the same lookup. |
 
 ### Kept for stored data
 
-These names stay because stored data or in-flight runs hold them:
+These names stay because stored data, in-flight runs or processes of an older release hold them:
 
-- Postgres tables, indexes, the trigger and the notify channel: `saige_agent_definitions`, `saige_batch_jobs`, `saige_cache`, `saige_notifications`.
-- Durable ledger names: the workflow `saige.agent.run`, the steps `saige.batch.submit:` and `saige.batch.results:`, the event and channel `saige.batch`, and the lock `saige.agent_node.children:`.
-- The migration advisory lock `saige.migrations`.
+- Postgres tables, indexes, the trigger and the notify channel: `saige_agent_definitions`, `saige_batch_jobs`, `saige_cache`, `saige_notifications`. A rename would split readers and writers during a rolling deploy.
+- The advisory locks `saige.migrations` and `saige.agent_node.children:`. A process of an older release takes them under these names.
 - The gob type names `github.com/urmzd/saige/agent/types.*` that old durable runs wrote.
-- The JSON field `saige_accounting_id` in `run.usage.v1` events.
-- The memory file marker `<!-- saige-memory `.
-- The vendor batch metadata keys `saige_key` (Google) and `saige_tag` (OpenAI).
+- The JSON field `saige_accounting_id` in `run.usage.v1` events. A new name is a breaking change to the body, so a new type.
+- The extractor name `saige-extract` in `resolve.DefaultExtract`. It keys every stored extraction and appears in prompts.
+
+`internal/namecheck` fails on a new `saige` or `fiber` outside its allowlist.
 
 ## Go module path
 

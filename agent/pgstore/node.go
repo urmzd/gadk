@@ -27,7 +27,8 @@ var ErrConversationMismatch = errors.New("pgstore: node belongs to another conve
 // childIndex returns the next sibling position under parentUUID. It takes a
 // transaction-scoped advisory lock on the parent first, so concurrent writers
 // adding the first children of one parent get distinct positions. q must be a
-// transaction.
+// transaction. The lock keeps its name from before the Humagen rename, so a
+// writer of an older release excludes this one.
 func childIndex(ctx context.Context, q querier, conversationID, parentUUID string) (int, error) {
 	if _, err := q.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
 		"saige.agent_node.children:"+parentUUID); err != nil {

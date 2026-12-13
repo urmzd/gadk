@@ -82,7 +82,8 @@ func Prepare(rec Record, checks Checks, at time.Time) (Record, error) {
 }
 
 // Same reports whether two records hold the same definition: the same
-// content digest and the same policy hash.
+// content digest and the same policy. It hashes both policies again and
+// ignores the stored PolicyHash, which goes stale when PolicyDomain changes.
 func Same(a, b Record) bool { return a.same(b) }
 
 // SortVersions orders records lowest version first, as Versions returns them.

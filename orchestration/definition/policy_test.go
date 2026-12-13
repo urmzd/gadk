@@ -129,3 +129,38 @@ func TestChecksAcceptAdmitsAProviderAddedAtRunTime(t *testing.T) {
 		t.Fatal("Parse accepted a provider Accept refuses")
 	}
 }
+
+// TestPolicyHashGolden pins the hash of fixed policies under the current
+// PolicyDomain and encoding. Every stored Record.PolicyHash depends on them:
+// if this test fails, the change re-hashes every stored policy, and each
+// application needs a migration before it ships. Change the domain and the
+// golden values together, on purpose.
+func TestPolicyHashGolden(t *testing.T) {
+	if definition.PolicyDomain != "orchestration/policy/v1" {
+		t.Errorf("PolicyDomain = %q; a new domain re-hashes every stored policy", definition.PolicyDomain)
+	}
+	for name, tc := range map[string]struct {
+		policy definition.Policy
+		want   string
+	}{
+		"zero": {definition.Policy{}, "sha256:1b36033d43f750e7416400823a52254c2b51d0b5cda3ea39d086801093cd558d"},
+		"full": {definition.Policy{
+			SessionDepth:   2,
+			OpenChildren:   4,
+			Subscriptions:  []definition.Subscription{{Channel: "github/acme", Types: []string{"pull_request.", "issue."}}},
+			WorkspaceAreas: []string{"notes/", "drafts/"},
+			MCPWrite:       []string{"github"},
+			Knowledge:      []definition.Corpus{{Name: "Docs", URI: "s3://docs", Options: map[string]string{"k": "8"}}},
+			FallbackOn:     []string{"rate_limit", "unavailable"},
+			Approvers:      []string{"role:maintainer", "ada"},
+			SelfApproval:   true,
+			Answerers:      []string{"ada"},
+			TaggedOnly:     true,
+			Choices:        &definition.Choices{Models: []string{"anthropic/claude"}, Efforts: []string{"High", "low"}},
+		}, "sha256:3d7e91924e7b7076e8b7fb85082c199a7949f38f40b7e70834cd1e1c4a0e330b"},
+	} {
+		if got := tc.policy.Hash(); got != tc.want {
+			t.Errorf("%s: hash = %s, want %s", name, got, tc.want)
+		}
+	}
+}

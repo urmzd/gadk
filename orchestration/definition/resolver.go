@@ -81,6 +81,12 @@ func (p Pin) hash() string {
 type Loaded struct {
 	Pin   Pin
 	Agent Agent
+	// PolicyHashStale reports that the root's record stores a PolicyHash
+	// other than the hash of its policy, for example one written under an
+	// older PolicyDomain. Verify checks the policy itself against the pin,
+	// so a stale stored hash does not fail the run. The application should
+	// migrate the record or log it.
+	PolicyHashStale bool
 }
 
 // Resolver turns names into pins and pins back into agents, over one
@@ -237,9 +243,12 @@ func subagentVersions(res *sdef.Resolved) []Version {
 
 // Verify reloads exactly what pin names and checks it still is what was
 // pinned: the pin's own hash, the root and every sub-agent version, humagen's
-// resolved digest and the policy hash. A pin that does not hold, a missing
-// row and an empty digest fail terminally (durable.NonRetryable). A store
-// that cannot be reached fails retryably.
+// resolved digest and the policy hash. The policy hash is computed again
+// from the root's stored policy; the record's own PolicyHash is derived at
+// write time and is not trusted, so a stale one only sets
+// Loaded.PolicyHashStale. A pin that does not hold, a missing row and an
+// empty digest fail terminally (durable.NonRetryable). A store that cannot
+// be reached fails retryably.
 func (r *Resolver) Verify(ctx context.Context, tenant string, pin Pin) (Loaded, error) {
 	fail := func(format string, args ...any) (Loaded, error) {
 		return Loaded{}, durable.NonRetryable(fmt.Errorf("%w: %s@%s: %s", ErrPin, pin.Name, pin.Version, fmt.Sprintf(format, args...)))
@@ -284,8 +293,12 @@ func (r *Resolver) Verify(ctx context.Context, tenant string, pin Pin) (Loaded, 
 		}
 		tree = append(tree, a)
 	}
-	if got := tree[0].Policy.Hash(); got != pin.PolicyHash || root.PolicyHash != pin.PolicyHash {
-		return fail("the policy changed: it hashes to %s, the run pinned %s", got, pin.PolicyHash)
+	// The policy is what is checked. The stored hash is derived from it, so
+	// a stored hash that differs from the computed one is stale, not a
+	// change.
+	policyHash := tree[0].Policy.Hash()
+	if policyHash != pin.PolicyHash {
+		return fail("the policy changed: it hashes to %s, the record stores %s, the run pinned %s", policyHash, root.PolicyHash, pin.PolicyHash)
 	}
 	res, err := resolve(pin.Name, tree)
 	if err != nil {
@@ -297,5 +310,5 @@ func (r *Resolver) Verify(ctx context.Context, tenant string, pin Pin) (Loaded, 
 	if !slices.Equal(subagentVersions(res), pin.Subagents) {
 		return fail("the sub-agents resolve to other versions than the run pinned")
 	}
-	return Loaded{Pin: pin, Agent: tree[0]}, nil
+	return Loaded{Pin: pin, Agent: tree[0], PolicyHashStale: root.PolicyHash != policyHash}, nil
 }

@@ -45,20 +45,29 @@ func Step[O any](ctx context.Context, name string, fn func(context.Context) (O, 
 	return out, nil
 }
 
-// StepRenamed is Step for a step renamed after runs recorded it under
-// legacy. A run whose history holds this call's record under legacy replays
-// that record, so the step does not run again; every other call records
-// name. Keep the legacy name until no run recorded under it can still
-// resume.
-func StepRenamed[O any](ctx context.Context, name, legacy string, fn func(context.Context) (O, error)) (O, error) {
-	return Step(ctx, recordedName(ctx, run.KindStep, name, legacy), fn)
+// StepRenamed is Step for a step known by two names while it is renamed.
+// The call replays its record under name or alias, whichever the run
+// recorded first, so it does not run again; with neither, it records name.
+//
+// A rename takes two releases, so that processes of both releases share
+// runs during a rolling deploy or a rollback. In the first, name is the old
+// name and alias the new one: older processes replay what this one records,
+// and this one replays what the next one records. In the second, name is
+// the new name and alias the old one. Drop alias once no run recorded under
+// it can resume.
+func StepRenamed[O any](ctx context.Context, name, alias string, fn func(context.Context) (O, error)) (O, error) {
+	return Step(ctx, recordedName(ctx, run.KindStep, name, alias), fn)
 }
 
-// recordedName is legacy when the run under ctx recorded the next call of
-// kind under legacy, else name.
-func recordedName(ctx context.Context, kind run.Kind, name, legacy string) string {
-	if f, ok := replay.FromContext(ctx); ok && legacy != "" && f.Recorded(kind, legacy) {
-		return legacy
+// recordedName is whichever of name and alias the run under ctx recorded
+// first for the next call of kind, and name when it recorded neither.
+func recordedName(ctx context.Context, kind run.Kind, name, alias string) string {
+	f, ok := replay.FromContext(ctx)
+	if !ok || alias == "" {
+		return name
+	}
+	if got, ok := f.FirstRecorded(kind, name, alias); ok {
+		return got
 	}
 	return name
 }

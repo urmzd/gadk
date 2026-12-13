@@ -39,13 +39,14 @@ func Event[O any](ctx context.Context, name string) (O, error) {
 	return out, nil
 }
 
-// EventRenamed is Event for an event renamed after runs recorded it under
-// legacy. A run whose history holds this wait's record under legacy reads
-// that record; every other wait reads name, so a signal must be sent on
-// name. A run parked before the rename resumes on a signal under either
-// name.
-func EventRenamed[O any](ctx context.Context, name, legacy string) (O, error) {
-	return Event[O](ctx, recordedName(ctx, run.KindEvent, name, legacy))
+// EventRenamed is Event for an event known by two names while it is
+// renamed. It reads the record under name or alias, whichever the run
+// recorded first: a record that arrives later under the other name never
+// changes what a replay reads. With neither, it waits on name, and a signal
+// under either name resumes the run. During a rename, signal both names
+// until no process waits on only one; see StepRenamed for the two releases.
+func EventRenamed[O any](ctx context.Context, name, alias string) (O, error) {
+	return Event[O](ctx, recordedName(ctx, run.KindEvent, name, alias))
 }
 
 // Emit appends a delta to the run's stream, tagged with the activity

@@ -2,9 +2,11 @@ package durable_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/urmzd/humagen-sdk/durable"
 	"github.com/urmzd/humagen-sdk/durable/ledger"
@@ -117,5 +119,65 @@ func TestStepRenamed_PassThroughOutsideRun(t *testing.T) {
 	v, err := durable.StepRenamed(context.Background(), "new", "old", func(context.Context) (int, error) { return 7, nil })
 	if err != nil || v != 7 {
 		t.Fatalf("v=%d err=%v", v, err)
+	}
+}
+
+// record writes a step or event record with its own recording time, as a
+// process of either release would have.
+func record(t *testing.T, lgr ledger.Ledger, kind run.Kind, name, value string, at time.Time) {
+	t.Helper()
+	key := name + "#0"
+	if kind == run.KindEvent {
+		key = "event:" + key
+	}
+	out, _ := json.Marshal(value)
+	if _, err := lgr.Record(context.Background(), run.Record{RunID: "r1", Key: key, Kind: kind, Name: name,
+		Codec: run.JSONCodec{}.ContentType(), Status: run.RecordOK, Output: out, RecordedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// When a run holds a record under both names, the one recorded first is
+// replayed, whichever name it is under, and a record that arrives later
+// under the other name does not change a replay.
+func TestRenamed_FirstRecordWins(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name          string
+		kind          run.Kind
+		first, second string // names, in recording order
+	}{
+		{"step, alias first", run.KindStep, "old", "new"},
+		{"step, name first", run.KindStep, "new", "old"},
+		{"event, alias first", run.KindEvent, "old", "new"},
+		{"event, name first", run.KindEvent, "new", "old"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lgr := ledger.NewMemory()
+			newRun(t, lgr, "r1")
+			record(t, lgr, c.kind, c.first, "first", t0)
+			read := func(attempt int) string {
+				var got string
+				if err := inRun(t, lgr, nil, "r1", attempt, func(ctx context.Context) error {
+					var err error
+					if c.kind == run.KindEvent {
+						got, err = durable.EventRenamed[string](ctx, "new", "old")
+					} else {
+						got, err = durable.StepRenamed(ctx, "new", "old", func(context.Context) (string, error) { return "ran", nil })
+					}
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			if got := read(1); got != "first" {
+				t.Fatalf("replayed %q, want the first record", got)
+			}
+			record(t, lgr, c.kind, c.second, "late", t0.Add(time.Minute))
+			if got := read(2); got != "first" {
+				t.Fatalf("after a late record, replayed %q, want the first record", got)
+			}
+		})
 	}
 }

@@ -143,17 +143,25 @@ func (f *Frame) scoped(kind run.Kind, name string) string {
 	return f.prefix() + name
 }
 
-// Recorded reports whether the run's history holds the record the next call
-// of kind to name would replay, under the executing parent. It consumes no
-// occurrence, so the call that follows still takes the same key. A step or
-// event renamed after runs recorded it asks this of its old name, and
-// replays that name only when the history holds it.
-func (f *Frame) Recorded(kind run.Kind, name string) bool {
+// FirstRecorded returns the name, of names, whose record for the next call
+// of kind the run's history holds, under the executing parent; when several
+// do, the one recorded first, and on a tie the earliest in names. ok is
+// false when none does. It consumes no occurrence, so the call that follows
+// still takes the same key. A step or event known by two names during a
+// rename asks this of both, and the first record stays the one replayed
+// when a record under the other name arrives later.
+func (f *Frame) FirstRecorded(kind run.Kind, names ...string) (name string, ok bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	scoped := f.scoped(kind, name)
-	_, hit := f.memo[scoped+"#"+strconv.Itoa(f.counts[scoped])]
-	return hit
+	var first run.Record
+	for _, n := range names {
+		scoped := f.scoped(kind, n)
+		rec, hit := f.memo[scoped+"#"+strconv.Itoa(f.counts[scoped])]
+		if hit && (!ok || rec.RecordedAt.Before(first.RecordedAt)) {
+			name, first, ok = n, rec, true
+		}
+	}
+	return name, ok
 }
 
 // Do executes one wrapped call under replay semantics. input must already be

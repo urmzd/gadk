@@ -88,6 +88,8 @@ var kept = []struct {
 		[]string{"orchestration/event/run.go", "docs/architecture/orchestration.md"}},
 	{"saige-extract", "extractor name that keys every stored extraction and appears in prompts",
 		[]string{"orchestration/attachment/resolve/"}},
+	{"`saige` and `fiber`", "the contributor rule that names the retired names",
+		[]string{"AGENTS.md"}},
 }
 
 // skipped are files and directories never scanned.

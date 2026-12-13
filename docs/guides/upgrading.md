@@ -40,13 +40,13 @@ The layering is CLI, then server, then SDK. The CLI is [urmzd/humagen-cli](https
 | `event.UsageCall.SaigeAccountingID` (Go field) | `event.UsageCall.CallID` | The JSON name `saige_accounting_id` is unchanged. |
 | Import alias `saigetypes` | `sdktypes` | Not applicable. |
 | `bench/saige` module | `bench/humagen` | Not applicable. |
-| Durable workflow `saige.agent.run` (`workflow.DefaultWorkflow`) | `humagen.agent.run` | Yes (`workflow.LegacyDefaultWorkflow`). `Register` serves both names for the default workflow and `Start` accepts a run recorded under the old one. New runs record the new name. |
-| Durable batch steps `saige.batch.submit:<job>` and `saige.batch.results:<job>`, and the event `saige.batch:<job>` | `humagen.batch.submit:<job>`, `humagen.batch.results:<job>`, `humagen.batch:<job>` | Yes. `AwaitBatch` replays a step or event a run recorded under the old name (`durable.StepRenamed`, `durable.EventRenamed`), so it does not run again. New records use the new names, and watchers signal the new event. |
-| Notifier channel `saige.batch` (`batch.DefaultChannel`) | `humagen.batch` | Yes (`batch.LegacyChannel`). A runner on the default channel also listens on the old one. It publishes only on the new one. |
-| Notifier channel `saige.durable.local` (`local.SignalChannel`) | `humagen.durable.local` | Yes (`local.LegacySignalChannel`). `Await` also listens on the old one. The engine announces only on the new one, so a waiter on an older release misses those announcements: upgrade every process that shares a run directory. |
-| Notifier channel `saige.eval.online` (`online.DefaultChannel`) | `humagen.eval.online` | Yes (`online.LegacyChannel`). `Watch` on the default channel also listens on the old one. `Announce` publishes on the new one. |
-| Memory file header `<!-- saige-memory ` | `<!-- humagen-memory ` | Yes. `FileStore` reads both and writes the new one. A process on an older release reads a new file as a plain semantic memory. |
-| Vendor batch metadata `saige_key` (Google) and `saige_tag` (OpenAI) | `humagen_key` and `humagen_tag` | Yes. Results of a Google batch and `FindBatch` on OpenAI read both. New batches carry only the new key. |
+| Durable workflow `saige.agent.run` (`workflow.DefaultWorkflow`) | `humagen.agent.run` | Yes (`workflow.LegacyDefaultWorkflow`). `Register` serves both names and `Start` accepts a run recorded under either. This release still records new runs under the old name, which older workers know. The next release records the new name. |
+| Durable batch steps `saige.batch.submit:<job>` and `saige.batch.results:<job>`, and the event `saige.batch:<job>` | `humagen.batch.submit:<job>`, `humagen.batch.results:<job>`, `humagen.batch:<job>` | Yes. `AwaitBatch` replays a step or event under either name, whichever was recorded first (`durable.StepRenamed`, `durable.EventRenamed`). This release records the old step names and signals both event names. The next release records and signals only the new names. |
+| Notifier channel `saige.batch` (`batch.DefaultChannel`) | `humagen.batch` | Yes (`batch.LegacyChannel`). A runner on the default channel listens and, in this release, publishes on both. |
+| Notifier channel `saige.durable.local` (`local.SignalChannel`) | `humagen.durable.local` | Yes (`local.LegacySignalChannel`). `Await` listens and the engine announces on both in this release. |
+| Notifier channel `saige.eval.online` (`online.DefaultChannel`) | `humagen.eval.online` | Yes (`online.LegacyChannel`). `Watch` on the default channel listens and `Announce` publishes on both in this release. |
+| Memory file header `<!-- saige-memory ` | `<!-- humagen-memory ` | Yes. `FileStore` reads both. This release still writes the old header; the next release writes the new one. |
+| Vendor batch metadata `saige_key` (Google) and `saige_tag` (OpenAI) | `humagen_key` and `humagen_tag` | Yes. Results of a Google batch and `FindBatch` on OpenAI read both. This release writes both keys on each batch; the next release writes only the new one. |
 | Session ID hash domain `fiber/session/v1` (changed to `orchestration/session/v1` on 2026-12-04) | `orchestration/session/v1` | Yes (`session.Key.LegacyID`). `Memory.Open` and `Postgres.Open` return a session stored under its key's legacy ID when there is none under the new ID. New sessions get the new ID. A host with its own session store does the same lookup. |
 
 ### Kept for stored data
@@ -58,6 +58,8 @@ These names stay because stored data, in-flight runs or processes of an older re
 - The gob type names `github.com/urmzd/saige/agent/types.*` that old durable runs wrote.
 - The JSON field `saige_accounting_id` in `run.usage.v1` events. A new name is a breaking change to the body, so a new type.
 - The extractor name `saige-extract` in `resolve.DefaultExtract`. It keys every stored extraction and appears in prompts.
+
+Each rename above takes two releases, as `definition.WriteAPIVersion` did in v0.80.0: this release reads both names and writes the old one, or both where a duplicate is harmless. The next release writes only the new names. Roll back no further than this release once the next one has written anything.
 
 `internal/namecheck` fails on a new `saige` or `fiber` outside its allowlist.
 

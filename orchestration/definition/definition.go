@@ -65,16 +65,22 @@ type Record struct {
 	// Digest is humagen's digest of Content ("sha256:<hex>"). The store
 	// computes it; a caller's value is ignored.
 	Digest string `json:"digest"`
-	// Policy is the orchestration sidecar, and PolicyHash its Hash.
+	// Policy is the orchestration sidecar, and PolicyHash its Hash as the
+	// store computed it at write time. PolicyHash is derived: a change to
+	// PolicyDomain or the encoding leaves it stale, so no check trusts it.
+	// Checks hash Policy again.
 	Policy     Policy    `json:"policy"`
 	PolicyHash string    `json:"policy_hash"`
 	CreatedAt  time.Time `json:"created_at"`
 	CreatedBy  string    `json:"created_by"`
 }
 
-// same reports whether two records hold the same definition.
+// same reports whether two records hold the same definition: the same
+// content digest and the same policy. The policies are compared by their
+// hash as this build computes it, not by the stored PolicyHash, so a record
+// stored under an older PolicyDomain still equals its re-import.
 func (r Record) same(o Record) bool {
-	return r.Digest == o.Digest && r.PolicyHash == o.PolicyHash
+	return r.Digest == o.Digest && r.Policy.Hash() == o.Policy.Hash()
 }
 
 // Source keeps definitions per tenant. Every method is scoped to the tenant

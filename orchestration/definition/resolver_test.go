@@ -2,7 +2,11 @@ package definition_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/urmzd/humagen-sdk/durable/run"
@@ -173,5 +177,127 @@ func TestResolveRefusesRetired(t *testing.T) {
 	}
 	if _, err := r.Verify(ctx, "acme", pin); err != nil {
 		t.Errorf("a pinned run lost its retired sub-agent: %v", err)
+	}
+}
+
+// legacyPolicyDomain is the policy hash domain before #230 renamed it.
+// Records stored then still carry hashes under it.
+const legacyPolicyDomain = "fiber/policy/v1"
+
+// legacyPolicyHash is p's hash under legacyPolicyDomain, as Policy.Hash
+// computed it before the rename.
+func legacyPolicyHash(t *testing.T, p definition.Policy) string {
+	t.Helper()
+	raw, err := json.Marshal(p.Normalize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.New()
+	h.Write([]byte(legacyPolicyDomain))
+	h.Write([]byte{0})
+	h.Write(raw)
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// legacyStored is a Source whose Get returns docs-bot@1.0.0 with the policy
+// hash it would have been stored with under legacyPolicyDomain, and the
+// policy edit applied, if any.
+func legacyStored(t *testing.T, src definition.Source, edit func(*definition.Policy)) tampered {
+	t.Helper()
+	return tampered{Source: src, name: "docs-bot", version: "1.0.0", edit: func(r definition.Record) definition.Record {
+		r.PolicyHash = legacyPolicyHash(t, r.Policy)
+		if edit != nil {
+			edit(&r.Policy)
+		}
+		return r
+	}}
+}
+
+func putWithPolicy(t *testing.T, src definition.Source) definition.Record {
+	t.Helper()
+	rec := definitiontest.Record("acme", "docs-bot", "1.0.0", "Answer.")
+	rec.Policy = definition.Policy{WorkspaceAreas: []string{"notes/"}, Answerers: []string{"ada"}, TaggedOnly: true}
+	return put(t, src, rec)
+}
+
+func TestVerifyHoldsForALegacyStoredPolicyHash(t *testing.T) {
+	ctx := context.Background()
+	src := definition.NewMemory()
+	stored := putWithPolicy(t, src)
+	legacy := legacyStored(t, src, nil)
+	if got, _ := legacy.Get(ctx, "acme", "docs-bot", "1.0.0"); got.PolicyHash == stored.PolicyHash {
+		t.Fatalf("the legacy hash %s is the current one", got.PolicyHash)
+	}
+
+	r := definition.NewResolver(legacy, definition.Checks{})
+	pin, err := r.ResolveAt(ctx, "acme", "docs-bot", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pin.PolicyHash != stored.Policy.Hash() {
+		t.Errorf("pin policy hash %s, want the computed %s", pin.PolicyHash, stored.Policy.Hash())
+	}
+	loaded, err := r.Verify(ctx, "acme", pin)
+	if err != nil {
+		t.Fatalf("verify of a record whose only change is its stored hash domain: %v", err)
+	}
+	if !loaded.PolicyHashStale {
+		t.Error("verify did not report the stale stored policy hash")
+	}
+	if want := legacyPolicyHash(t, stored.Policy); loaded.StoredPolicyHash != want {
+		t.Errorf("stored policy hash %s, want the legacy %s", loaded.StoredPolicyHash, want)
+	}
+
+	fresh, err := definition.NewResolver(src, definition.Checks{}).Verify(ctx, "acme", pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.PolicyHashStale {
+		t.Error("verify reported a current stored policy hash as stale")
+	}
+}
+
+func TestVerifyRefusesAPolicyEditUnderALegacyHash(t *testing.T) {
+	ctx := context.Background()
+	src := definition.NewMemory()
+	stored := putWithPolicy(t, src)
+	pin, err := definition.NewResolver(src, definition.Checks{}).Resolve(ctx, "acme", "docs-bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := legacyStored(t, src, func(p *definition.Policy) { p.WorkspaceAreas = []string{"everything/"} })
+	_, err = definition.NewResolver(edited, definition.Checks{}).Verify(ctx, "acme", pin)
+	if !errors.Is(err, definition.ErrPin) || !run.IsNonRetryable(err) {
+		t.Fatalf("verify after a policy edit = %v, want a terminal ErrPin", err)
+	}
+	got, _ := edited.Get(ctx, "acme", "docs-bot", "1.0.0")
+	computed, legacyHash := got.Policy.Hash(), legacyPolicyHash(t, stored.Policy)
+	for what, want := range map[string]string{"computed": computed, "stored": legacyHash, "pinned": pin.PolicyHash} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error does not name the %s hash %s: %v", what, want, err)
+		}
+	}
+	if computed == legacyHash || computed == pin.PolicyHash || legacyHash == pin.PolicyHash {
+		t.Fatalf("the three hashes are not distinct: computed %s, stored %s, pinned %s", computed, legacyHash, pin.PolicyHash)
+	}
+}
+
+func TestSameIgnoresTheStoredPolicyHash(t *testing.T) {
+	ctx := context.Background()
+	src := definition.NewMemory()
+	fresh := putWithPolicy(t, src)
+	legacy, err := legacyStored(t, src, nil).Get(ctx, "acme", "docs-bot", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !definition.Same(legacy, fresh) || !definition.Same(fresh, legacy) {
+		t.Error("a record stored under the legacy policy domain differs from its re-import")
+	}
+
+	// A stored hash that matches does not hide a policy that differs.
+	other := fresh
+	other.Policy.WorkspaceAreas = []string{"everything/"}
+	if definition.Same(other, fresh) {
+		t.Error("two records with different policies and the same stored hash are the same")
 	}
 }

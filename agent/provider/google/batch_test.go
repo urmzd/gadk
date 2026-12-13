@@ -92,6 +92,11 @@ func TestGeminiBatch(t *testing.T) {
 	if len(inline) != 3 {
 		t.Fatalf("inline requests = %d", len(inline))
 	}
+	// This release writes the custom ID under both keys, so an older
+	// release can collect the batch.
+	if md := inline[0].(map[string]any)["metadata"].(map[string]any); md[batchKey] == nil || md[batchKey] != md[legacyBatchKey] {
+		t.Fatalf("request metadata = %v, want the custom ID under both keys", md)
+	}
 	second := inline[1].(map[string]any)["request"].(map[string]any)
 	if gc := second["generationConfig"].(map[string]any); gc["responseMimeType"] != "application/json" {
 		t.Fatalf("schema request = %v", second)
@@ -185,6 +190,14 @@ func TestVertexBatch(t *testing.T) {
 	}
 	if model := job["model"]; !strings.HasSuffix(model.(string), "gemini-3.1-flash-lite") {
 		t.Fatalf("job model = %v", model)
+	}
+	input := strings.TrimPrefix(job["inputConfig"].(map[string]any)["gcsSource"].(map[string]any)["uris"].([]any)[0].(string), "gs://bkt/")
+	var first map[string]any
+	if err := json.Unmarshal([]byte(strings.SplitN(objects[input], "\n", 2)[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if labels := first["request"].(map[string]any)["labels"].(map[string]any); labels[batchKey] == nil || labels[batchKey] != labels[legacyBatchKey] {
+		t.Fatalf("request labels = %v, want the custom ID under both keys", labels)
 	}
 	if got[0].Text() != "answer" || got[1].Text() != "answer" {
 		t.Fatalf("results = %+v", got)

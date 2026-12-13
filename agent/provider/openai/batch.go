@@ -28,7 +28,10 @@ const (
 	// batchTagKey is the metadata key that carries BatchSubmitOptions.Tag.
 	batchTagKey = "humagen_tag"
 	// legacyBatchTagKey is batchTagKey before the Humagen rename. A batch
-	// an older release submitted carries it, so FindBatch still matches it.
+	// an older release submitted carries it, so FindBatch still matches it,
+	// and in this release a batch carries both keys, so an older release
+	// still finds it and does not submit it again. The next release writes
+	// batchTagKey only.
 	legacyBatchTagKey = "saige_tag"
 	// metaEndpoint names the handle field that records the batch endpoint.
 	metaEndpoint = "endpoint"
@@ -123,7 +126,7 @@ func (a *Adapter) submitBatch(ctx context.Context, reqs []types.BatchRequest, li
 	}
 	params := openai.BatchNewParams{InputFileID: file.ID, Endpoint: endpoint, CompletionWindow: openai.BatchNewParamsCompletionWindow24h}
 	if opts.Tag != "" {
-		params.Metadata = shared.Metadata{batchTagKey: opts.Tag}
+		params.Metadata = shared.Metadata{batchTagKey: opts.Tag, legacyBatchTagKey: opts.Tag}
 	}
 	b, err := a.client.Batches.New(ctx, params)
 	if err != nil {

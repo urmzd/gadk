@@ -167,6 +167,9 @@ func TestBatchChatCompletions(t *testing.T) {
 	if stub.purpose != "batch" || stub.endpoint != "/v1/chat/completions" || stub.create["completion_window"] != "24h" {
 		t.Fatalf("upload purpose %q, create %v", stub.purpose, stub.create)
 	}
+	if md := stub.create["metadata"].(map[string]any); md[legacyBatchTagKey] != md[batchTagKey] {
+		t.Fatalf("metadata = %v, want the tag under both keys", md)
+	}
 	if md := stub.create["metadata"].(map[string]any); md[batchTagKey] == "" {
 		t.Fatalf("metadata = %v", md)
 	}

@@ -33,7 +33,9 @@ const (
 	// AI) that carries a request's custom ID.
 	batchKey = "humagen_key"
 	// legacyBatchKey is batchKey before the Humagen rename. A batch an
-	// older release submitted carries it, so results still read it.
+	// older release submitted carries it, so results still read it, and in
+	// this release a batch carries both keys, so an older release can still
+	// collect it. The next release writes batchKey only (batchKeys).
 	legacyBatchKey = "saige_key"
 	// metaCount names the handle field that records the request count.
 	metaCount = "count"
@@ -71,7 +73,7 @@ func (a *Adapter) Submit(ctx context.Context, reqs []types.BatchRequest, opts ty
 		if err != nil {
 			return types.BatchHandle{}, fmt.Errorf("request %s: %w", r.CustomID, err)
 		}
-		inline[i] = &genai.InlinedRequest{Contents: contents, Config: config, Metadata: map[string]string{batchKey: r.CustomID}}
+		inline[i] = &genai.InlinedRequest{Contents: contents, Config: config, Metadata: batchKeys(r.CustomID)}
 		raw, err := json.Marshal(inline[i])
 		if err != nil {
 			return types.BatchHandle{}, fmt.Errorf("request %s: encode: %w", r.CustomID, err)
@@ -433,6 +435,12 @@ func (v *VertexBatch) Submit(ctx context.Context, reqs []types.BatchRequest, opt
 		Meta: map[string]string{metaCount: strconv.Itoa(len(reqs)), "output": output}}, nil
 }
 
+// batchKeys is the metadata or labels that carry a request's custom ID:
+// batchKey and, in this release, legacyBatchKey.
+func batchKeys(id string) map[string]string {
+	return map[string]string{batchKey: id, legacyBatchKey: id}
+}
+
 // customID is the custom ID a result's metadata or labels carry, under
 // batchKey or, for a batch an older release submitted, legacyBatchKey.
 func customID(m map[string]string) string {
@@ -445,7 +453,7 @@ func customID(m map[string]string) string {
 // restRequest is the REST form of a GenerateContentRequest, which batch
 // prediction reads from each input line.
 func restRequest(contents []*genai.Content, c *genai.GenerateContentConfig, key string) map[string]any {
-	req := map[string]any{"contents": contents, "labels": map[string]string{batchKey: key}}
+	req := map[string]any{"contents": contents, "labels": batchKeys(key)}
 	if c.SystemInstruction != nil {
 		req["systemInstruction"] = c.SystemInstruction
 	}

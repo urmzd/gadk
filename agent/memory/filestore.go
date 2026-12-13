@@ -26,11 +26,13 @@ const MaxFileBytes = 256 << 10
 
 // metaPrefix and metaSuffix delimit the header line Remember writes. The
 // header is JSON encoded with HTML escaping, so it cannot contain the suffix.
-// legacyMetaPrefix is the prefix files written before the Humagen rename
-// carry; it is read, never written.
+// legacyMetaPrefix is the prefix before the Humagen rename. Both are read.
+// This release still writes legacyMetaPrefix (writeMetaPrefix), so an older
+// release reads the files it writes; the next release writes metaPrefix.
 const (
 	metaPrefix       = "<!-- humagen-memory "
 	legacyMetaPrefix = "<!-- saige-memory "
+	writeMetaPrefix  = legacyMetaPrefix
 	metaSuffix       = " -->"
 )
 
@@ -182,7 +184,7 @@ func encodeRecord(r Record) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []byte(metaPrefix + string(meta) + metaSuffix + "\n" + r.Content), nil
+	return []byte(writeMetaPrefix + string(meta) + metaSuffix + "\n" + r.Content), nil
 }
 
 // decodeRecord parses a file. A file without a header is a semantic memory

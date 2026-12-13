@@ -39,8 +39,9 @@ var (
 const DefaultChannel = "humagen.batch"
 
 // LegacyChannel is the name DefaultChannel had before the Humagen rename.
-// A Runner on DefaultChannel also listens here, so a job ending announced by
-// a process of an older release still wakes Wait. Nothing publishes on it.
+// A Runner on DefaultChannel listens and, in this release, publishes on
+// both, so it and a process of an older release wake each other. The next
+// release publishes on DefaultChannel only.
 const LegacyChannel = "saige.batch"
 
 // Runner manages durable batch jobs on one BatchProvider. It is safe for
@@ -77,7 +78,7 @@ func WithPricing(p types.Pricing) RunnerOption { return func(r *Runner) { r.pric
 
 // WithNotifier publishes job endings on channel (DefaultChannel when empty)
 // and lets Wait wake on them instead of waiting out its poll interval. On
-// DefaultChannel, Wait also wakes on LegacyChannel.
+// DefaultChannel, the runner also publishes and wakes on LegacyChannel.
 func WithNotifier(n types.Notifier, channel string) RunnerOption {
 	return func(r *Runner) {
 		r.notifier = n
@@ -386,14 +387,16 @@ func (r *Runner) publish(ctx context.Context, job Job) {
 	if r.notifier == nil {
 		return
 	}
-	if err := r.notifier.Publish(ctx, r.channel, []byte(job.ID)); err != nil {
-		r.logger.Warn("batch: notify", "job", job.ID, "error", err)
+	for _, c := range r.channels() {
+		if err := r.notifier.Publish(ctx, c, []byte(job.ID)); err != nil {
+			r.logger.Warn("batch: notify", "job", job.ID, "channel", c, "error", err)
+		}
 	}
 }
 
-// listenChannels are the channels Wait wakes on: the runner's channel, and
-// LegacyChannel too when that is DefaultChannel.
-func (r *Runner) listenChannels() []string {
+// channels are the channels a runner publishes on and Wait wakes on: the
+// runner's channel, and LegacyChannel too when that is DefaultChannel.
+func (r *Runner) channels() []string {
 	if r.channel == DefaultChannel {
 		return []string{DefaultChannel, LegacyChannel}
 	}
@@ -405,7 +408,7 @@ func (r *Runner) listenChannels() []string {
 func (r *Runner) Wait(ctx context.Context, id string) (Job, error) {
 	var wake <-chan types.Notification
 	if r.notifier != nil {
-		ch, cancel, err := notify.SubscribeAll(ctx, r.notifier, r.listenChannels()...)
+		ch, cancel, err := notify.SubscribeAll(ctx, r.notifier, r.channels()...)
 		if err == nil {
 			defer cancel()
 			wake = ch

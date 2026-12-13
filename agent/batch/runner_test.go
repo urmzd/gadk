@@ -296,8 +296,8 @@ func TestRunnerNotifierWakesWait(t *testing.T) {
 
 // TestRunnerWaitWakesOnLegacyChannel checks that a job ending announced by
 // a process of a release before the Humagen rename, on LegacyChannel, still
-// wakes Wait on DefaultChannel, and that a runner publishes only on
-// DefaultChannel.
+// wakes Wait on DefaultChannel, and that a runner announces an ending on
+// both channels, so a waiter of an older release wakes too.
 func TestRunnerWaitWakesOnLegacyChannel(t *testing.T) {
 	v := newFakeVendor()
 	v.autoEnd = false
@@ -311,6 +311,11 @@ func TestRunnerWaitWakesOnLegacyChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stopLegacy()
+	current, stopCurrent, err := n.Subscribe(ctx, DefaultChannel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopCurrent()
 	job, err := waiter.Submit(ctx, "job", requests("a"))
 	if err != nil {
 		t.Fatal(err)
@@ -333,13 +338,18 @@ func TestRunnerWaitWakesOnLegacyChannel(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("wait did not wake on the legacy channel")
 	}
-	// Wait saw the ending itself and announced it on DefaultChannel only:
-	// the one notification on LegacyChannel is the test's own.
+	// Wait saw the ending itself and announced it on both channels; the
+	// first notification on LegacyChannel is the test's own.
 	<-legacy
-	select {
-	case msg := <-legacy:
-		t.Fatalf("runner published on the legacy channel: %q", msg.Payload)
-	case <-time.After(50 * time.Millisecond):
+	for name, ch := range map[string]<-chan types.Notification{LegacyChannel: legacy, DefaultChannel: current} {
+		select {
+		case msg := <-ch:
+			if string(msg.Payload) != "job" {
+				t.Fatalf("%s: payload %q", name, msg.Payload)
+			}
+		case <-ctx.Done():
+			t.Fatalf("the runner did not announce on %s", name)
+		}
 	}
 }
 

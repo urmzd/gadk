@@ -109,7 +109,7 @@ func TestAwaitWakesOnAppendAndCancel(t *testing.T) {
 
 // A change announced by a process of a release before the Humagen rename,
 // on LegacySignalChannel, wakes Await. A change this release makes is
-// announced on SignalChannel only.
+// announced on both channels, so a waiter of an older release wakes too.
 func TestAwaitWakesOnLegacySignal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -156,15 +156,12 @@ func TestAwaitWakesOnLegacySignal(t *testing.T) {
 	if err := waiter.Cancel("run", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-current:
-	case <-ctx.Done():
-		t.Fatal("Cancel was not announced on SignalChannel")
-	}
-	select {
-	case msg := <-legacy:
-		t.Fatalf("the engine announced on the legacy channel: %s", msg.Payload)
-	case <-time.After(50 * time.Millisecond):
+	for _, ch := range []<-chan types.Notification{current, legacy} {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatal("Cancel was not announced on both channels")
+		}
 	}
 }
 

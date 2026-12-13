@@ -17,11 +17,14 @@ import (
 const SignalChannel = "humagen.durable.local"
 
 // LegacySignalChannel is the name SignalChannel had before the Humagen
-// rename. Await also listens here, so a change announced by a process of an
-// older release still wakes it. Nothing publishes on it: a waiter on an older
-// release misses changes a newer process announces, so upgrade every process
-// that shares a run.
+// rename. Await listens and, in this release, an Engine announces on both,
+// so it and a process of an older release wake each other. The next release
+// announces on SignalChannel only.
 const LegacySignalChannel = "saige.durable.local"
+
+// signalChannels are the channels an Engine announces on and Await listens
+// on.
+var signalChannels = []string{SignalChannel, LegacySignalChannel}
 
 // Signal kinds.
 const (
@@ -65,8 +68,10 @@ func signal(ctx context.Context, n types.Notifier, sig Signal) error {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), signalTimeout)
 	defer cancel()
-	if err := n.Publish(ctx, SignalChannel, raw); err != nil {
-		return fmt.Errorf("%w: %w", ErrSignal, err)
+	for _, c := range signalChannels {
+		if err := n.Publish(ctx, c, raw); err != nil {
+			return fmt.Errorf("%w: %w", ErrSignal, err)
+		}
 	}
 	return nil
 }
@@ -93,7 +98,7 @@ func (e *Engine) Await(ctx context.Context, id string, ready func(State) bool) (
 	if ready == nil {
 		return State{}, errors.New("await requires a ready function")
 	}
-	ch, cancel, err := notify.SubscribeAll(ctx, e.Notifier, SignalChannel, LegacySignalChannel)
+	ch, cancel, err := notify.SubscribeAll(ctx, e.Notifier, signalChannels...)
 	if err != nil {
 		return State{}, err
 	}

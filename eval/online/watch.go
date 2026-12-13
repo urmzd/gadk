@@ -14,18 +14,21 @@ import (
 	"github.com/urmzd/humagen-sdk/eval/store"
 )
 
-// Announce publishes ref on channel (DefaultChannel when empty), telling a
-// [Sampler.Watch] that the run ending at ref finished. Call it after the
+// Announce publishes ref on channel (DefaultChannel when empty, and in this
+// release LegacyChannel too), telling a [Sampler.Watch] that the run ending
+// at ref finished. Call it after the
 // run's final node is stored. The payload is the ref as JSON.
 func Announce(ctx context.Context, n types.Notifier, channel string, ref Ref) error {
-	if channel == "" {
-		channel = DefaultChannel
-	}
 	payload, err := json.Marshal(ref)
 	if err != nil {
 		return err
 	}
-	return n.Publish(ctx, channel, payload)
+	for _, c := range channels(channel) {
+		if err := n.Publish(ctx, c, payload); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // WatchOptions configures [Sampler.Watch].
@@ -56,11 +59,7 @@ func (s *Sampler) Watch(ctx context.Context, n types.Notifier, src Source, opts 
 	if s.Store == nil {
 		return Report{}, errors.New("online: sampler has no store")
 	}
-	channels := []string{opts.Channel}
-	if opts.Channel == "" || opts.Channel == DefaultChannel {
-		channels = []string{DefaultChannel, LegacyChannel}
-	}
-	ch, cancel, err := notify.SubscribeAll(ctx, n, channels...)
+	ch, cancel, err := notify.SubscribeAll(ctx, n, channels(opts.Channel)...)
 	if err != nil {
 		return Report{}, err
 	}

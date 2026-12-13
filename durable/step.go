@@ -57,16 +57,24 @@ func Step[O any](ctx context.Context, name string, fn func(context.Context) (O, 
 // and this one replays what the next one records. In the second, name is
 // the new name and alias the old one. Drop alias once no run recorded under
 // it can resume.
+//
+// No other step under the same parent may use name or alias: such a call
+// fails the run with run.ErrNonDeterministic.
 func StepRenamed[O any](ctx context.Context, name, alias string, fn func(context.Context) (O, error)) (O, error) {
-	return Step(ctx, recordedName(ctx, run.KindStep, name, alias), fn)
+	n, err := recordedName(ctx, run.KindStep, name, alias)
+	if err != nil {
+		var zero O
+		return zero, err
+	}
+	return Step(ctx, n, fn)
 }
 
 // recordedName prepares the next call of kind under name and alias and
 // returns the name to make it under.
-func recordedName(ctx context.Context, kind run.Kind, name, alias string) string {
+func recordedName(ctx context.Context, kind run.Kind, name, alias string) (string, error) {
 	f, ok := replay.FromContext(ctx)
 	if !ok || alias == "" {
-		return name
+		return name, nil
 	}
 	return f.Renamed(kind, name, alias)
 }

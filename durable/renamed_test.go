@@ -301,3 +301,37 @@ func TestRenamed_DuplicateIsNotUnconsumed(t *testing.T) {
 		t.Fatalf("unconsumed = %v, want none", keys)
 	}
 }
+
+// A plain step that uses one of a renamed step's names under the same
+// parent fails the run in either order, instead of shifting a key.
+func TestRenamed_PlainCallOnARenamedNameFails(t *testing.T) {
+	plain := func(ctx context.Context) error {
+		_, err := durable.Step(ctx, "new", func(context.Context) (string, error) { return "plain", nil })
+		return err
+	}
+	renamed := func(ctx context.Context) error {
+		_, err := durable.StepRenamed(ctx, "old", "new", func(context.Context) (string, error) { return "renamed", nil })
+		return err
+	}
+	for _, c := range []struct {
+		name        string
+		first, then func(context.Context) error
+	}{
+		{"plain then renamed", plain, renamed},
+		{"renamed then plain", renamed, plain},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			lgr := ledger.NewMemory()
+			newRun(t, lgr, "r1")
+			err := inRun(t, lgr, nil, "r1", 1, func(ctx context.Context) error {
+				if err := c.first(ctx); err != nil {
+					t.Fatalf("first call: %v", err)
+				}
+				return c.then(ctx)
+			})
+			if !errors.Is(err, run.ErrNonDeterministic) {
+				t.Fatalf("err = %v, want run.ErrNonDeterministic", err)
+			}
+		})
+	}
+}

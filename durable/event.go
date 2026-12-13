@@ -49,9 +49,15 @@ func Event[O any](ctx context.Context, name string) (O, error) {
 // During a rename, signal both names until no process waits on only one.
 // Client.Signal counts occurrences per name, so give a renamed event a name
 // awaited once per run, as AwaitBatch does with the job ID; see StepRenamed
-// for the two releases.
+// for the two releases. No other event under the same parent may use name
+// or alias: such a wait fails the run with run.ErrNonDeterministic.
 func EventRenamed[O any](ctx context.Context, name, alias string) (O, error) {
-	return Event[O](ctx, recordedName(ctx, run.KindEvent, name, alias))
+	n, err := recordedName(ctx, run.KindEvent, name, alias)
+	if err != nil {
+		var zero O
+		return zero, err
+	}
+	return Event[O](ctx, n)
 }
 
 // Emit appends a delta to the run's stream, tagged with the activity

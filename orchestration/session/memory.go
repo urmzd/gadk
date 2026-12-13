@@ -39,6 +39,9 @@ func (m *Memory) Open(ctx context.Context, tenant string, o Open) (Record, error
 	if r, ok := m.rows[scope(tenant, id)]; ok {
 		return r, nil
 	}
+	if r, ok := m.rows[scope(tenant, k.LegacyID())]; ok && r.Key == k {
+		return r, nil // opened before the ID's domain changed
+	}
 	depth := 0
 	if strings.HasPrefix(k.Parent, "s_") {
 		p, ok := m.rows[scope(tenant, k.Parent)]

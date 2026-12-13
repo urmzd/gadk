@@ -7,10 +7,14 @@ package namecheck
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -92,38 +96,31 @@ var kept = []struct {
 		[]string{"AGENTS.md"}},
 }
 
-// skipped are files and directories never scanned.
-var skipped = map[string]bool{".git": true, ".worktrees": true, "node_modules": true}
+// lockfiles hold names of other projects' dependencies, never ours.
+var lockfiles = map[string]bool{"go.sum": true, "go.work.sum": true, "package-lock.json": true, "pnpm-lock.yaml": true, "yarn.lock": true, "Cargo.lock": true, "uv.lock": true}
 
 func TestNoRetiredNames(t *testing.T) {
 	root := moduleRoot(t)
 	used := map[[2]string]bool{}
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel := filepath.ToSlash(strings.TrimPrefix(p, root+string(filepath.Separator)))
-		if skipped[d.Name()] {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil // a worktree's .git is a file
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if inHistory(rel) {
-			return nil
+	for _, rel := range trackedFiles(t, root) {
+		if inHistory(rel) || lockfiles[path.Base(rel)] {
+			continue
 		}
 		if retired.MatchString(rel) {
 			t.Errorf("%s: the path holds a retired name", rel)
 		}
-		data, err := os.ReadFile(p)
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // deleted in the working tree
+		}
 		if err != nil {
-			return err
+			t.Fatal(err)
+		}
+		if bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
+			continue // binary
 		}
 		if !retired.Match(data) {
-			return nil
+			continue
 		}
 		for i, line := range bytes.Split(data, []byte("\n")) {
 			if !retired.Match(line) {
@@ -133,10 +130,6 @@ func TestNoRetiredNames(t *testing.T) {
 				t.Errorf("%s:%d: a retired name outside the allowlist: %s", rel, i+1, strings.TrimSpace(string(line)))
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 	for _, k := range kept {
 		for _, p := range k.paths {
@@ -145,6 +138,33 @@ func TestNoRetiredNames(t *testing.T) {
 			}
 		}
 	}
+}
+
+// trackedFiles are the files git tracks under root, and new files it does
+// not ignore, as slash-separated paths relative to root.
+func trackedFiles(t *testing.T, root string) []string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	cmd := exec.Command("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && bytes.Contains(exit.Stderr, []byte("not a git repository")) {
+			t.Skip("not a git checkout")
+		}
+		t.Fatalf("git ls-files: %v", err)
+	}
+	var files []string
+	for _, f := range bytes.Split(out, []byte{0}) {
+		if len(f) > 0 {
+			files = append(files, string(f))
+		}
+	}
+	slices.Sort(files)
+	return slices.Compact(files)
 }
 
 // allowed reports whether every retired name in line lies inside a token
@@ -185,11 +205,11 @@ func covers(line, token string, i int) bool {
 	}
 }
 
-func under(rel, path string) bool {
-	if strings.HasSuffix(path, "/") {
-		return strings.HasPrefix(rel, path)
+func under(rel, entry string) bool {
+	if strings.HasSuffix(entry, "/") {
+		return strings.HasPrefix(rel, entry)
 	}
-	return rel == path
+	return rel == entry
 }
 
 func inHistory(rel string) bool {

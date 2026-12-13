@@ -63,12 +63,18 @@ const DefaultWorkflow = "humagen.agent.run"
 // rename. Register serves DefaultWorkflow under both names, and Start
 // accepts a run recorded under either. This release still records new runs
 // under LegacyDefaultWorkflow, so a worker of an older release, which knows
-// only that name, can run them. The next release records DefaultWorkflow.
+// only that name, can run them (legacyWrites).
 const LegacyDefaultWorkflow = "saige.agent.run"
 
-// writeDefaultWorkflow is the name Start records a run of DefaultWorkflow
-// under. The next release sets it to DefaultWorkflow.
-const writeDefaultWorkflow = LegacyDefaultWorkflow
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), Start records a
+// run of DefaultWorkflow under LegacyDefaultWorkflow, AwaitBatch records its
+// steps under the legacy names, and a job's end is signaled under both
+// event names, so workers of an older release share every run. The next
+// release sets it to false and everything is written under the new names.
+// Both releases read both names. Change nothing else: every write and read
+// name is derived from it (Engine.renamed).
+const legacyWrites = true
 
 // Factory returns a fresh agent, tree and budget for one execution of a run.
 // It is called on the first execution and again on every replay, so it must
@@ -87,6 +93,9 @@ type Engine struct {
 	q        queue.Queue
 	client   *dt.Client
 	registry *run.Registry
+	// legacyWrites is the package's legacyWrites; a test sets it to false
+	// to run the next release beside this one.
+	legacyWrites bool
 }
 
 // New composes an engine from a durable ledger and queue. Nothing is
@@ -98,7 +107,18 @@ func New(lgr ledger.Ledger, q queue.Queue) *Engine {
 		q:           q,
 		client:      dt.New(lgr, q),
 		registry:    run.NewRegistry(),
+
+		legacyWrites: legacyWrites,
 	}
+}
+
+// renamed returns the name a renamed call records under and its alias, the
+// other name it also reads, from current and legacy, followed by suffix.
+func (e *Engine) renamed(current, legacy, suffix string) (name, alias string) {
+	if e.legacyWrites {
+		return legacy + suffix, current + suffix
+	}
+	return current + suffix, legacy + suffix
 }
 
 // Worker returns a workflow worker over the engine's ledger, queue and
@@ -151,14 +171,11 @@ func (e *Engine) Register(name string, factory Factory) *Workflow {
 	if name != DefaultWorkflow {
 		return &Workflow{fn: dt.ActivityIn(e.registry, name, body), names: []string{name}}
 	}
-	w := &Workflow{names: []string{DefaultWorkflow, LegacyDefaultWorkflow}}
-	for _, n := range w.names {
-		fn := dt.ActivityIn(e.registry, n, body)
-		if n == writeDefaultWorkflow {
-			w.fn = fn
-		}
+	write, alias := e.renamed(DefaultWorkflow, LegacyDefaultWorkflow, "")
+	return &Workflow{
+		fn:    dt.ActivityIn(e.registry, write, body),
+		names: []string{write, dt.ActivityIn(e.registry, alias, body).Name()},
 	}
-	return w
 }
 
 // execute is the workflow body. It runs on every attempt, from the top: the

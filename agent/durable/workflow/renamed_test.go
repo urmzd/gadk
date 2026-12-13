@@ -3,6 +3,8 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -11,7 +13,9 @@ import (
 
 	dt "github.com/urmzd/humagen-sdk/durable"
 	"github.com/urmzd/humagen-sdk/durable/ledger"
+	"github.com/urmzd/humagen-sdk/durable/queue"
 	"github.com/urmzd/humagen-sdk/durable/run"
+	"github.com/urmzd/humagen-sdk/durable/worker"
 
 	"github.com/urmzd/humagen-sdk/agent"
 	"github.com/urmzd/humagen-sdk/agent/batch"
@@ -303,5 +307,105 @@ func TestAwaitBatchResumesNextReleaseParkedRun(t *testing.T) {
 	keys := recordNames(t, e.lgr)
 	if !slices.Contains(keys, batchSubmit+"job-1#0") || slices.Contains(keys, legacyBatchSubmit+"job-1#0") || !slices.Contains(keys, legacyBatchResults+"job-1#0") {
 		t.Fatalf("records = %v, want the new submit replayed and the results recorded under the legacy name", keys)
+	}
+}
+
+// nextRelease makes e behave as the next release of the rename: it writes
+// the new names and still reads both (legacyWrites = false).
+func nextRelease(e *Engine) *Engine {
+	e.legacyWrites = false
+	return e
+}
+
+// runWorker runs a worker for e until the returned stop is called.
+func runWorker(e *Engine) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	w := e.Worker(worker.WithLeaseTTL(300*time.Millisecond), worker.WithJanitorEvery(20*time.Millisecond),
+		worker.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))
+	done := make(chan struct{})
+	go func() { defer close(done); _ = w.Run(ctx) }()
+	return func() { cancel(); <-done }
+}
+
+// The next release beside this one, on one ledger: a run parked by one
+// release resumes on the other. Its submit replays, so the vendor sees one
+// batch and the run records one submit step, and the results are recorded
+// under the resuming release's name.
+func TestAwaitBatchNextReleaseBesideThisRelease(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		parks, resume bool // legacyWrites of each side
+	}{
+		{"this parks, next resumes", true, false},
+		{"next parks, this resumes", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := testContext(t)
+			f := newBatchFixture(t)
+			lgr, q := ledger.NewMemory(), queue.NewMemory()
+			side := func(writesLegacy bool) *Engine {
+				e := New(lgr, q)
+				e.legacyWrites = writesLegacy
+				return e
+			}
+
+			a := side(c.parks)
+			wf := f.register(a)
+			stopA := runWorker(a)
+			if _, err := dt.Start(ctx, a.client, wf, "go", dt.WithRunID("run-1")); err != nil {
+				t.Fatal(err)
+			}
+			f.waitForOwner(t, ctx)
+			stopA()
+
+			b := side(c.resume)
+			f.register(b)
+			defer runWorker(b)()
+			watchCtx, stop := context.WithCancel(ctx)
+			defer stop()
+			go func() { _ = b.WatchBatches(watchCtx, f.jobs, 5*time.Millisecond) }()
+			close(f.model.release)
+			got, err := dt.HandleFor[[]string](b.client, "run-1").Result(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 2 || got[0] != "a=done: one" || got[1] != "b=done: two" {
+				t.Fatalf("results = %v", got)
+			}
+			if n := f.vendor.submits.Load(); n != 1 {
+				t.Fatalf("vendor submits = %d, want 1", n)
+			}
+			var submits []string
+			for _, k := range recordNames(t, lgr) {
+				if strings.Contains(k, "batch.submit:") {
+					submits = append(submits, k)
+				}
+			}
+			if len(submits) != 1 {
+				t.Fatalf("submit records = %v, want one: the resuming release replays it", submits)
+			}
+			results, _ := b.renamed(batchResults, legacyBatchResults, "job-1")
+			if keys := recordNames(t, lgr); !slices.Contains(keys, results+"#0") {
+				t.Fatalf("records = %v, want the results under %s", keys, results)
+			}
+		})
+	}
+}
+
+// The next release records DefaultWorkflow, and this release accepts it.
+func TestNextReleaseRecordsDefaultWorkflow(t *testing.T) {
+	ctx := testContext(t)
+	lgr, q := ledger.NewMemory(), queue.NewMemory()
+	next := nextRelease(New(lgr, q))
+	input := []types.Message{types.UserMsg(types.Text("hi"))}
+	if err := next.Start(ctx, next.Register("", func(string) *agent.Agent { return nil }), "run-1", input); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := next.getRun(ctx, "run-1"); err != nil || r.Name != DefaultWorkflow {
+		t.Fatalf("next release recorded %q, %v; want %q", r.Name, err, DefaultWorkflow)
+	}
+	this := New(lgr, q)
+	if err := this.Start(ctx, this.Register("", func(string) *agent.Agent { return nil }), "run-1", input); err != nil {
+		t.Fatalf("this release on the next release's run: %v", err)
 	}
 }

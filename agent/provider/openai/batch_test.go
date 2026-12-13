@@ -27,6 +27,9 @@ type batchStub struct {
 	polls    int
 	purpose  string
 	endpoint string
+	// tagKey is the metadata key the stub's batch carries its tag under,
+	// batchTagKey when empty.
+	tagKey string
 }
 
 func (s *batchStub) handler(t *testing.T) http.HandlerFunc {
@@ -92,8 +95,12 @@ func (s *batchStub) id(i int) string {
 }
 
 func (s *batchStub) batch(status string) string {
+	tagKey := s.tagKey
+	if tagKey == "" {
+		tagKey = batchTagKey
+	}
 	b := map[string]any{"id": "batch_1", "object": "batch", "endpoint": s.endpoint, "input_file_id": "file-in",
-		"completion_window": "24h", "status": status, "created_at": 1791547200, "metadata": map[string]string{batchTagKey: "tag-1"},
+		"completion_window": "24h", "status": status, "created_at": 1791547200, "metadata": map[string]string{tagKey: "tag-1"},
 		"request_counts": map[string]int{"total": 4, "completed": 2, "failed": 2}}
 	if status == "completed" {
 		b["output_file_id"], b["error_file_id"], b["completed_at"] = "file-out", "file-err", 1791549000
@@ -230,5 +237,19 @@ func TestBatchFindAndCancel(t *testing.T) {
 	}
 	if err := a.Cancel(ctx, h); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A batch a release before the Humagen rename submitted carries its tag
+// under legacyBatchTagKey, and FindBatch still finds it.
+func TestBatchFindsALegacyTag(t *testing.T) {
+	stub := &batchStub{endpoint: "/v1/responses", tagKey: legacyBatchTagKey}
+	server := httptest.NewServer(stub.handler(t))
+	defer server.Close()
+	a := must.Get(New(Config{APIKey: "k", Model: "gpt-6-luna"}, WithBaseURL(server.URL)))
+	since := time.Unix(1791547200, 0).Add(-time.Minute)
+	h, ok, err := a.FindBatch(context.Background(), types.BatchQuery{Tag: "tag-1", Since: since})
+	if err != nil || !ok || h.ID != "batch_1" {
+		t.Fatalf("find = %+v %v %v", h, ok, err)
 	}
 }

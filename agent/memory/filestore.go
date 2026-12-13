@@ -26,9 +26,12 @@ const MaxFileBytes = 256 << 10
 
 // metaPrefix and metaSuffix delimit the header line Remember writes. The
 // header is JSON encoded with HTML escaping, so it cannot contain the suffix.
+// legacyMetaPrefix is the prefix files written before the Humagen rename
+// carry; it is read, never written.
 const (
-	metaPrefix = "<!-- saige-memory "
-	metaSuffix = " -->"
+	metaPrefix       = "<!-- humagen-memory "
+	legacyMetaPrefix = "<!-- saige-memory "
+	metaSuffix       = " -->"
 )
 
 // FileStore keeps memories as files, one directory per scope:
@@ -187,11 +190,16 @@ func encodeRecord(r Record) ([]byte, error) {
 func decodeRecord(id string, data []byte, mod time.Time) Record {
 	r := Record{ID: id, Kind: KindSemantic, Content: string(data), CreatedAt: mod.UTC()}
 	first, rest, _ := strings.Cut(string(data), "\n")
-	if !strings.HasPrefix(first, metaPrefix) || !strings.HasSuffix(first, metaSuffix) {
+	header, ok := strings.CutPrefix(first, metaPrefix)
+	if !ok {
+		header, ok = strings.CutPrefix(first, legacyMetaPrefix)
+	}
+	header, hasSuffix := strings.CutSuffix(header, metaSuffix)
+	if !ok || !hasSuffix {
 		return r
 	}
 	var m fileMeta
-	if err := json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(first, metaPrefix), metaSuffix)), &m); err != nil {
+	if err := json.Unmarshal([]byte(header), &m); err != nil {
 		return r
 	}
 	r.Content = rest

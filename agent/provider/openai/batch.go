@@ -26,7 +26,10 @@ const (
 	batchMaxRequests = 50_000
 	batchMaxBytes    = 200 << 20
 	// batchTagKey is the metadata key that carries BatchSubmitOptions.Tag.
-	batchTagKey = "saige_tag"
+	batchTagKey = "humagen_tag"
+	// legacyBatchTagKey is batchTagKey before the Humagen rename. A batch
+	// an older release submitted carries it, so FindBatch still matches it.
+	legacyBatchTagKey = "saige_tag"
 	// metaEndpoint names the handle field that records the batch endpoint.
 	metaEndpoint = "endpoint"
 	// finishContentFilter is the normalized finish reason of a refusal.
@@ -527,7 +530,7 @@ func (a *Adapter) FindBatch(ctx context.Context, q types.BatchQuery) (types.Batc
 		if unix(b.CreatedAt).Before(q.Since) {
 			break
 		}
-		if b.Metadata[batchTagKey] == q.Tag {
+		if b.Metadata[batchTagKey] == q.Tag || b.Metadata[legacyBatchTagKey] == q.Tag {
 			return types.BatchHandle{Provider: providerName, Model: string(a.model), ID: b.ID,
 				Meta: map[string]string{metaEndpoint: b.Endpoint}}, true, nil
 		}

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/urmzd/humagen-sdk/agent/notify"
 	"github.com/urmzd/humagen-sdk/agent/types"
 	"github.com/urmzd/humagen-sdk/eval"
 	"github.com/urmzd/humagen-sdk/eval/store"
@@ -29,7 +30,8 @@ func Announce(ctx context.Context, n types.Notifier, channel string, ref Ref) er
 
 // WatchOptions configures [Sampler.Watch].
 type WatchOptions struct {
-	// Channel is the notifier channel; empty means DefaultChannel.
+	// Channel is the notifier channel; empty means DefaultChannel. On
+	// DefaultChannel, Watch also listens on LegacyChannel.
 	Channel string
 	// Since, when set, first sweeps runs that finished from Since until
 	// the subscription started, into the same run. A notification is a
@@ -54,11 +56,11 @@ func (s *Sampler) Watch(ctx context.Context, n types.Notifier, src Source, opts 
 	if s.Store == nil {
 		return Report{}, errors.New("online: sampler has no store")
 	}
-	channel := opts.Channel
-	if channel == "" {
-		channel = DefaultChannel
+	channels := []string{opts.Channel}
+	if opts.Channel == "" || opts.Channel == DefaultChannel {
+		channels = []string{DefaultChannel, LegacyChannel}
 	}
-	ch, cancel, err := n.Subscribe(ctx, channel)
+	ch, cancel, err := notify.SubscribeAll(ctx, n, channels...)
 	if err != nil {
 		return Report{}, err
 	}

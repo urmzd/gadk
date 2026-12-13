@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/urmzd/humagen-sdk/agent/notify"
 	"github.com/urmzd/humagen-sdk/agent/types"
 )
 
@@ -35,7 +36,12 @@ var (
 )
 
 // DefaultChannel is the notifier channel a Runner publishes job endings on.
-const DefaultChannel = "saige.batch"
+const DefaultChannel = "humagen.batch"
+
+// LegacyChannel is the name DefaultChannel had before the Humagen rename.
+// A Runner on DefaultChannel also listens here, so a job ending announced by
+// a process of an older release still wakes Wait. Nothing publishes on it.
+const LegacyChannel = "saige.batch"
 
 // Runner manages durable batch jobs on one BatchProvider. It is safe for
 // concurrent use. See the package documentation for the guarantees.
@@ -70,7 +76,8 @@ func WithBudget(b *types.Budget) RunnerOption { return func(r *Runner) { r.budge
 func WithPricing(p types.Pricing) RunnerOption { return func(r *Runner) { r.pricing = &p } }
 
 // WithNotifier publishes job endings on channel (DefaultChannel when empty)
-// and lets Wait wake on them instead of waiting out its poll interval.
+// and lets Wait wake on them instead of waiting out its poll interval. On
+// DefaultChannel, Wait also wakes on LegacyChannel.
 func WithNotifier(n types.Notifier, channel string) RunnerOption {
 	return func(r *Runner) {
 		r.notifier = n
@@ -384,12 +391,21 @@ func (r *Runner) publish(ctx context.Context, job Job) {
 	}
 }
 
+// listenChannels are the channels Wait wakes on: the runner's channel, and
+// LegacyChannel too when that is DefaultChannel.
+func (r *Runner) listenChannels() []string {
+	if r.channel == DefaultChannel {
+		return []string{DefaultChannel, LegacyChannel}
+	}
+	return []string{r.channel}
+}
+
 // Wait polls until the job leaves the vendor: ended, failed or collected.
 // It polls with backoff and wakes early when the notifier reports the job.
 func (r *Runner) Wait(ctx context.Context, id string) (Job, error) {
 	var wake <-chan types.Notification
 	if r.notifier != nil {
-		ch, cancel, err := r.notifier.Subscribe(ctx, r.channel)
+		ch, cancel, err := notify.SubscribeAll(ctx, r.notifier, r.listenChannels()...)
 		if err == nil {
 			defer cancel()
 			wake = ch

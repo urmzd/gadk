@@ -65,8 +65,10 @@ func TestGeminiBatch(t *testing.T) {
 			key := func(i int) string {
 				return reqs[i].(map[string]any)["metadata"].(map[string]any)[batchKey].(string)
 			}
+			// The first response carries its custom ID under the key a
+			// release before the Humagen rename wrote, and still maps back.
 			_, _ = io.WriteString(w, `{"name":"batches/b1","metadata":{"state":"BATCH_STATE_SUCCEEDED","output":{"inlinedResponses":{"inlinedResponses":[`+
-				`{"metadata":{"`+batchKey+`":"`+key(0)+`"},"response":`+geminiText("Paris")+`},`+
+				`{"metadata":{"`+legacyBatchKey+`":"`+key(0)+`"},"response":`+geminiText("Paris")+`},`+
 				`{"metadata":{"`+batchKey+`":"`+key(1)+`"},"response":`+geminiText(`{\"label\":\"spam\"}`)+`},`+
 				`{"metadata":{"`+batchKey+`":"`+key(2)+`"},"error":{"code":3,"message":"invalid argument"}}]}}}}`)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/batches/b1:cancel"):
@@ -192,5 +194,23 @@ func TestVertexBatch(t *testing.T) {
 	}
 	if _, err := NewVertexBatch(a, "s3://nope"); err == nil {
 		t.Fatal("accepted a non-gs location")
+	}
+}
+
+// customID reads batchKey, and legacyBatchKey for a batch a release before
+// the Humagen rename submitted.
+func TestBatchCustomIDReadsTheLegacyKey(t *testing.T) {
+	for _, c := range []struct {
+		m    map[string]string
+		want string
+	}{
+		{map[string]string{batchKey: "a"}, "a"},
+		{map[string]string{legacyBatchKey: "b"}, "b"},
+		{map[string]string{batchKey: "a", legacyBatchKey: "b"}, "a"},
+		{nil, ""},
+	} {
+		if got := customID(c.m); got != c.want {
+			t.Errorf("customID(%v) = %q, want %q", c.m, got, c.want)
+		}
 	}
 }

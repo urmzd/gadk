@@ -19,7 +19,10 @@ import (
 const legacyDir = "../../internal/testdata/legacy/durable/"
 
 // TestLegacyLedgerResumes loads the ledger of a run the release before
-// typed parts recorded and left parked on an approval, and resumes it.
+// typed parts recorded and left parked on an approval, and resumes it. The
+// run was recorded under LegacyDefaultWorkflow, the name before the Humagen
+// rename, so this also checks that the old name still resumes and replays
+// its recorded steps.
 func TestLegacyLedgerResumes(t *testing.T) {
 	ctx := testContext(t)
 	raw, err := os.ReadFile(legacyDir + "workflow/v1_ledger.json")
@@ -32,6 +35,9 @@ func TestLegacyLedgerResumes(t *testing.T) {
 	}
 	if err := json.Unmarshal(raw, &dump); err != nil {
 		t.Fatal(err)
+	}
+	if dump.Run.Name != LegacyDefaultWorkflow {
+		t.Fatalf("fixture workflow = %q, want %q", dump.Run.Name, LegacyDefaultWorkflow)
 	}
 	lgr := ledger.NewMemory()
 	if err := lgr.Accept(ctx, dump.Run); err != nil {
@@ -69,6 +75,9 @@ func TestLegacyLedgerResumes(t *testing.T) {
 	e := New(lgr, queue.NewMemory())
 	var c legacyrun.Counters
 	wf := e.Register("", func(string) *agent.Agent { return legacyrun.Agent(&c) })
+	if wf.Name() != DefaultWorkflow {
+		t.Fatalf("workflow = %q, want %q", wf.Name(), DefaultWorkflow)
+	}
 	startWorker(t, e)
 
 	state, err := e.Inspect(ctx, legacyrun.RunID)

@@ -8,15 +8,20 @@ import (
 	"os"
 	"time"
 
+	"github.com/urmzd/humagen-sdk/agent/notify"
 	"github.com/urmzd/humagen-sdk/agent/types"
 )
 
 // SignalChannel is the notifier channel an Engine with a Notifier announces
 // state changes on.
-//
-// It keeps the name it had before the Humagen rename, so processes of both
-// versions wake each other during a rolling deploy.
-const SignalChannel = "saige.durable.local"
+const SignalChannel = "humagen.durable.local"
+
+// LegacySignalChannel is the name SignalChannel had before the Humagen
+// rename. Await also listens here, so a change announced by a process of an
+// older release still wakes it. Nothing publishes on it: a waiter on an older
+// release misses changes a newer process announces, so upgrade every process
+// that shares a run.
+const LegacySignalChannel = "saige.durable.local"
 
 // Signal kinds.
 const (
@@ -88,7 +93,7 @@ func (e *Engine) Await(ctx context.Context, id string, ready func(State) bool) (
 	if ready == nil {
 		return State{}, errors.New("await requires a ready function")
 	}
-	ch, cancel, err := e.Notifier.Subscribe(ctx, SignalChannel)
+	ch, cancel, err := notify.SubscribeAll(ctx, e.Notifier, SignalChannel, LegacySignalChannel)
 	if err != nil {
 		return State{}, err
 	}

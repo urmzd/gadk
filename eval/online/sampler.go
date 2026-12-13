@@ -24,10 +24,12 @@ const DefaultSuite = "online"
 
 // DefaultChannel is the notifier channel [Announce] and [Sampler.Watch]
 // use when none is given.
-//
-// It keeps the name it had before the Humagen rename, so processes of both
-// versions hear each other during a rolling deploy.
-const DefaultChannel = "saige.eval.online"
+const DefaultChannel = "humagen.eval.online"
+
+// LegacyChannel is the name DefaultChannel had before the Humagen rename.
+// [Sampler.Watch] on DefaultChannel also listens here, so a run announced by
+// a process of an older release is still scored. Nothing publishes on it.
+const LegacyChannel = "saige.eval.online"
 
 // Filter selects the records a [Sampler] considers. Zero fields match
 // everything; set fields must all match.

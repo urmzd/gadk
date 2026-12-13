@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -103,6 +104,67 @@ func TestAwaitWakesOnAppendAndCancel(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Await not woken by Cancel")
+	}
+}
+
+// A change announced by a process of a release before the Humagen rename,
+// on LegacySignalChannel, wakes Await. A change this release makes is
+// announced on SignalChannel only.
+func TestAwaitWakesOnLegacySignal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	n := notify.NewMemory(16)
+	defer n.Close(ctx)
+	dir := t.TempDir()
+	waiter := &Engine{Directory: dir, ApprovalTTL: time.Hour, Notifier: n}
+	old := &Engine{Directory: dir, ApprovalTTL: time.Hour} // announces nothing itself
+	suspendedRun(t, waiter, "run")
+	legacy, stopLegacy, err := n.Subscribe(ctx, LegacySignalChannel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopLegacy()
+
+	done := make(chan error, 1)
+	go func() { _, err := waiter.Await(ctx, "run", Resumable); done <- err }()
+	time.Sleep(20 * time.Millisecond)
+	if err := old.Append("run", "v1", "msg-1", []types.Message{types.UserMsg(types.Text("more"))}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(Signal{RunID: "run", Kind: SignalInput})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Publish(ctx, LegacySignalChannel, raw); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("Await not woken by a legacy signal")
+	}
+	<-legacy // the test's own legacy signal
+
+	current, stopCurrent, err := n.Subscribe(ctx, SignalChannel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopCurrent()
+	if err := waiter.Cancel("run", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-current:
+	case <-ctx.Done():
+		t.Fatal("Cancel was not announced on SignalChannel")
+	}
+	select {
+	case msg := <-legacy:
+		t.Fatalf("the engine announced on the legacy channel: %s", msg.Payload)
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 

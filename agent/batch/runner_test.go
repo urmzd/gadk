@@ -294,6 +294,55 @@ func TestRunnerNotifierWakesWait(t *testing.T) {
 	}
 }
 
+// TestRunnerWaitWakesOnLegacyChannel checks that a job ending announced by
+// a process of a release before the Humagen rename, on LegacyChannel, still
+// wakes Wait on DefaultChannel, and that a runner publishes only on
+// DefaultChannel.
+func TestRunnerWaitWakesOnLegacyChannel(t *testing.T) {
+	v := newFakeVendor()
+	v.autoEnd = false
+	n := notify.NewMemory(16)
+	store := NewMemoryStore()
+	waiter := must.Get(NewRunner(RunnerConfig{Provider: v, Store: store}, WithNotifier(n, ""), WithPollInterval(time.Hour, time.Hour)))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	legacy, stopLegacy, err := n.Subscribe(ctx, LegacyChannel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopLegacy()
+	job, err := waiter.Submit(ctx, "job", requests("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan Job, 1)
+	go func() {
+		j, _ := waiter.Wait(ctx, "job")
+		done <- j
+	}()
+	time.Sleep(50 * time.Millisecond)
+	v.end(job.Handle.ID, types.BatchEnded)
+	if err := n.Publish(ctx, LegacyChannel, []byte("job")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case j := <-done:
+		if j.State != JobEnded {
+			t.Fatalf("state = %s", j.State)
+		}
+	case <-ctx.Done():
+		t.Fatal("wait did not wake on the legacy channel")
+	}
+	// Wait saw the ending itself and announced it on DefaultChannel only:
+	// the one notification on LegacyChannel is the test's own.
+	<-legacy
+	select {
+	case msg := <-legacy:
+		t.Fatalf("runner published on the legacy channel: %q", msg.Payload)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 // TestRunnerEphemeralResubmit checks that a local batch lost with its
 // process is submitted again.
 func TestRunnerEphemeralResubmit(t *testing.T) {

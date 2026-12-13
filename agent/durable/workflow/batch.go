@@ -14,7 +14,20 @@ import (
 )
 
 // BatchEvent is the event a batch job's end is signaled on.
-func BatchEvent(jobID string) string { return "saige.batch:" + jobID }
+func BatchEvent(jobID string) string { return batchEvent + jobID }
+
+// The names AwaitBatch records under, each followed by the job ID. Runs
+// recorded before the Humagen rename hold the legacy names, which AwaitBatch
+// still replays (durable.StepRenamed, durable.EventRenamed). Remove them once
+// no run recorded before the rename can resume.
+const (
+	batchEvent         = "humagen.batch:"
+	batchSubmit        = "humagen.batch.submit:"
+	batchResults       = "humagen.batch.results:"
+	legacyBatchEvent   = "saige.batch:"
+	legacyBatchSubmit  = "saige.batch.submit:"
+	legacyBatchResults = "saige.batch.results:"
+)
 
 // AwaitBatch submits (or resumes) batch job jobID from a workflow body and
 // parks the run until the job ends, so a batch that takes hours holds no
@@ -35,7 +48,7 @@ func (e *Engine) AwaitBatch(ctx context.Context, jobs *batch.Runner, jobID strin
 	if !ok {
 		return nil, errors.New("AwaitBatch called outside a durable run")
 	}
-	if _, err := dt.Step(ctx, "saige.batch.submit:"+jobID, func(ctx context.Context) (string, error) {
+	if _, err := dt.StepRenamed(ctx, batchSubmit+jobID, legacyBatchSubmit+jobID, func(ctx context.Context) (string, error) {
 		if _, err := jobs.Submit(ctx, jobID, reqs); err != nil {
 			if errors.Is(err, batch.ErrIndeterminate) {
 				return "", fmt.Errorf("%w: %w", ErrIndeterminate, err)
@@ -54,10 +67,10 @@ func (e *Engine) AwaitBatch(ctx context.Context, jobs *batch.Runner, jobID strin
 	}); err != nil {
 		return nil, err
 	}
-	if _, err := dt.Event[types.BatchStatus](ctx, BatchEvent(jobID)); err != nil {
+	if _, err := dt.EventRenamed[types.BatchStatus](ctx, BatchEvent(jobID), legacyBatchEvent+jobID); err != nil {
 		return nil, err
 	}
-	raw, err := dt.Step(ctx, "saige.batch.results:"+jobID, func(ctx context.Context) ([]byte, error) {
+	raw, err := dt.StepRenamed(ctx, batchResults+jobID, legacyBatchResults+jobID, func(ctx context.Context) ([]byte, error) {
 		results, err := jobs.Collect(ctx, jobID, reqs)
 		if err != nil {
 			return nil, err

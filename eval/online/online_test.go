@@ -454,7 +454,11 @@ func TestWatchScoresAnnouncedRuns(t *testing.T) {
 	announce(ids[3])
 	announce(ids[3]) // a repeat is scored once
 	announce(ids[1]) // not the end of a run
-	announce(ids[7])
+	// A process of a release before the Humagen rename announces on the
+	// legacy channel, and the run is still scored.
+	if err := online.Announce(ctx, n, online.LegacyChannel, online.Ref{Conversation: "conv-1", Node: string(ids[7])}); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		select {
 		case <-scored:

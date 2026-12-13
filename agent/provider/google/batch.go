@@ -31,7 +31,10 @@ const (
 	inlineMaxBytes = 19 << 20
 	// batchKey is the metadata key (Gemini API) and request label (Vertex
 	// AI) that carries a request's custom ID.
-	batchKey = "saige_key"
+	batchKey = "humagen_key"
+	// legacyBatchKey is batchKey before the Humagen rename. A batch an
+	// older release submitted carries it, so results still read it.
+	legacyBatchKey = "saige_key"
 	// metaCount names the handle field that records the request count.
 	metaCount = "count"
 	// maxScan bounds the jobs FindBatch lists.
@@ -146,7 +149,7 @@ func (a *Adapter) Results(ctx context.Context, h types.BatchHandle) iter.Seq2[ty
 			return
 		}
 		for _, r := range job.Dest.InlinedResponses {
-			res := types.BatchResult{CustomID: r.Metadata[batchKey]}
+			res := types.BatchResult{CustomID: customID(r.Metadata)}
 			fillResult(&res, a.model, r.Response, r.Error, outcome)
 			if !yield(res, nil) {
 				return
@@ -430,6 +433,15 @@ func (v *VertexBatch) Submit(ctx context.Context, reqs []types.BatchRequest, opt
 		Meta: map[string]string{metaCount: strconv.Itoa(len(reqs)), "output": output}}, nil
 }
 
+// customID is the custom ID a result's metadata or labels carry, under
+// batchKey or, for a batch an older release submitted, legacyBatchKey.
+func customID(m map[string]string) string {
+	if id, ok := m[batchKey]; ok {
+		return id
+	}
+	return m[legacyBatchKey]
+}
+
 // restRequest is the REST form of a GenerateContentRequest, which batch
 // prediction reads from each input line.
 func restRequest(contents []*genai.Content, c *genai.GenerateContentConfig, key string) map[string]any {
@@ -524,7 +536,7 @@ func (v *VertexBatch) Results(ctx context.Context, h types.BatchHandle) iter.Seq
 					yield(types.BatchResult{}, fmt.Errorf("google: decode batch result: %w", err))
 					return false
 				}
-				res := types.BatchResult{CustomID: l.Request.Labels[batchKey]}
+				res := types.BatchResult{CustomID: customID(l.Request.Labels)}
 				var jobErr *genai.JobError
 				if l.Status != "" {
 					jobErr = &genai.JobError{Message: l.Status}

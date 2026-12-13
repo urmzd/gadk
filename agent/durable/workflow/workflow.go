@@ -56,7 +56,13 @@ var (
 )
 
 // DefaultWorkflow is the workflow name Register uses for an empty name.
-const DefaultWorkflow = "saige.agent.run"
+const DefaultWorkflow = "humagen.agent.run"
+
+// LegacyDefaultWorkflow is the name DefaultWorkflow had before the Humagen
+// rename. Runs recorded before it carry this name, so Register also serves
+// it for DefaultWorkflow and Start accepts it. New runs record
+// DefaultWorkflow.
+const LegacyDefaultWorkflow = "saige.agent.run"
 
 // Factory returns a fresh agent, tree and budget for one execution of a run.
 // It is called on the first execution and again on every replay, so it must
@@ -102,6 +108,9 @@ func (e *Engine) Worker(opts ...worker.Option) *worker.Worker {
 // Workflow is a registered agent workflow.
 type Workflow struct {
 	fn *dt.ActivityFn[runInput, runOutput]
+	// legacy is the name runs of this workflow were recorded under before
+	// a rename, or empty.
+	legacy string
 }
 
 // Name returns the registered workflow name.
@@ -123,14 +132,21 @@ type runOutput struct {
 // Register every workflow before starting workers. The name is the
 // compatibility contract for recorded runs: give a workflow whose recorded
 // steps would no longer replay a new name. Registering a name twice panics.
+// DefaultWorkflow is also registered as LegacyDefaultWorkflow, so a run
+// recorded before the Humagen rename resumes.
 func (e *Engine) Register(name string, factory Factory) *Workflow {
 	if name == "" {
 		name = DefaultWorkflow
 	}
-	fn := dt.ActivityIn(e.registry, name, func(ctx context.Context, in runInput) (runOutput, error) {
+	body := func(ctx context.Context, in runInput) (runOutput, error) {
 		return e.execute(ctx, factory, in)
-	})
-	return &Workflow{fn: fn}
+	}
+	w := &Workflow{fn: dt.ActivityIn(e.registry, name, body)}
+	if name == DefaultWorkflow {
+		dt.ActivityIn(e.registry, LegacyDefaultWorkflow, body)
+		w.legacy = LegacyDefaultWorkflow
+	}
+	return w
 }
 
 // execute is the workflow body. It runs on every attempt, from the top: the
@@ -203,7 +219,7 @@ func (e *Engine) Start(ctx context.Context, w *Workflow, id string, input []type
 	if err != nil {
 		return err
 	}
-	if stored.Name != w.Name() {
+	if stored.Name != w.Name() && (w.legacy == "" || stored.Name != w.legacy) {
 		return fmt.Errorf("%w: run %s belongs to workflow %s", ErrConflict, id, stored.Name)
 	}
 	var in runInput

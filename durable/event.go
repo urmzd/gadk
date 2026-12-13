@@ -39,6 +39,15 @@ func Event[O any](ctx context.Context, name string) (O, error) {
 	return out, nil
 }
 
+// EventRenamed is Event for an event renamed after runs recorded it under
+// legacy. A run whose history holds this wait's record under legacy reads
+// that record; every other wait reads name, so a signal must be sent on
+// name. A run parked before the rename resumes on a signal under either
+// name.
+func EventRenamed[O any](ctx context.Context, name, legacy string) (O, error) {
+	return Event[O](ctx, recordedName(ctx, run.KindEvent, name, legacy))
+}
+
 // Emit appends a delta to the run's stream, tagged with the activity
 // currently executing. Deltas are advisory flow — sealed or superseded by
 // checkpoints, streamed to watchers, never truth. Outside a run, or when the

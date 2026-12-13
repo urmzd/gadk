@@ -112,24 +112,48 @@ func (f *Frame) Unconsumed() []string {
 func (f *Frame) nextKey(kind run.Kind, name, userKey string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	prefix := ""
+	if userKey != "" {
+		return f.prefix() + "k:" + userKey
+	}
+	scoped := f.scoped(kind, name)
+	n := f.counts[scoped]
+	f.counts[scoped] = n + 1
+	return scoped + "#" + strconv.Itoa(n)
+}
+
+// prefix is the executing parent's key and a slash, or "" at the top level.
+// f.mu must be held.
+func (f *Frame) prefix() string {
 	if n := len(f.active); n > 0 {
 		// The innermost active key already embeds its full ancestry
 		// ("a#0/b#1"), so it alone is the prefix — joining the stack
 		// would double every ancestor segment.
-		prefix = f.active[n-1] + "/"
+		return f.active[n-1] + "/"
 	}
-	if userKey != "" {
-		return prefix + "k:" + userKey
-	}
-	base := name
+	return ""
+}
+
+// scoped is the key of a call to name before its occurrence: events are
+// namespaced ("event:<name>"), and every key is under its parent's. f.mu
+// must be held.
+func (f *Frame) scoped(kind run.Kind, name string) string {
 	if kind == run.KindEvent {
-		base = "event:" + name
+		return f.prefix() + "event:" + name
 	}
-	scoped := prefix + base
-	n := f.counts[scoped]
-	f.counts[scoped] = n + 1
-	return scoped + "#" + strconv.Itoa(n)
+	return f.prefix() + name
+}
+
+// Recorded reports whether the run's history holds the record the next call
+// of kind to name would replay, under the executing parent. It consumes no
+// occurrence, so the call that follows still takes the same key. A step or
+// event renamed after runs recorded it asks this of its old name, and
+// replays that name only when the history holds it.
+func (f *Frame) Recorded(kind run.Kind, name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	scoped := f.scoped(kind, name)
+	_, hit := f.memo[scoped+"#"+strconv.Itoa(f.counts[scoped])]
+	return hit
 }
 
 // Do executes one wrapped call under replay semantics. input must already be

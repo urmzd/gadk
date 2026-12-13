@@ -44,3 +44,21 @@ func Step[O any](ctx context.Context, name string, fn func(context.Context) (O, 
 	}
 	return out, nil
 }
+
+// StepRenamed is Step for a step renamed after runs recorded it under
+// legacy. A run whose history holds this call's record under legacy replays
+// that record, so the step does not run again; every other call records
+// name. Keep the legacy name until no run recorded under it can still
+// resume.
+func StepRenamed[O any](ctx context.Context, name, legacy string, fn func(context.Context) (O, error)) (O, error) {
+	return Step(ctx, recordedName(ctx, run.KindStep, name, legacy), fn)
+}
+
+// recordedName is legacy when the run under ctx recorded the next call of
+// kind under legacy, else name.
+func recordedName(ctx context.Context, kind run.Kind, name, legacy string) string {
+	if f, ok := replay.FromContext(ctx); ok && legacy != "" && f.Recorded(kind, legacy) {
+		return legacy
+	}
+	return name
+}

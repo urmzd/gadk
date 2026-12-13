@@ -30,8 +30,7 @@ const (
 	// legacyBatchTagKey is batchTagKey before the Humagen rename. A batch
 	// an older release submitted carries it, so FindBatch still matches it,
 	// and in this release a batch carries both keys, so an older release
-	// still finds it and does not submit it again. The next release writes
-	// batchTagKey only.
+	// still finds it and does not submit it again (legacyWrites).
 	legacyBatchTagKey = "saige_tag"
 	// metaEndpoint names the handle field that records the batch endpoint.
 	metaEndpoint = "endpoint"
@@ -126,7 +125,10 @@ func (a *Adapter) submitBatch(ctx context.Context, reqs []types.BatchRequest, li
 	}
 	params := openai.BatchNewParams{InputFileID: file.ID, Endpoint: endpoint, CompletionWindow: openai.BatchNewParamsCompletionWindow24h}
 	if opts.Tag != "" {
-		params.Metadata = shared.Metadata{batchTagKey: opts.Tag, legacyBatchTagKey: opts.Tag}
+		params.Metadata = shared.Metadata{batchTagKey: opts.Tag}
+		if legacyWrites {
+			params.Metadata[legacyBatchTagKey] = opts.Tag
+		}
 	}
 	b, err := a.client.Batches.New(ctx, params)
 	if err != nil {
@@ -519,6 +521,12 @@ func (a *Adapter) Cancel(ctx context.Context, h types.BatchHandle) error {
 func (r *ResponsesAdapter) Cancel(ctx context.Context, h types.BatchHandle) error {
 	return r.base.Cancel(ctx, h)
 }
+
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), a batch carries
+// its tag under legacyBatchTagKey too, which an older release looks up. The
+// next release sets it to false. Both releases read both names.
+const legacyWrites = true
 
 // FindBatch implements types.BatchFinder by listing batches newest first
 // and matching the tag in their metadata. The list endpoint has no

@@ -35,7 +35,7 @@ const (
 	// legacyBatchKey is batchKey before the Humagen rename. A batch an
 	// older release submitted carries it, so results still read it, and in
 	// this release a batch carries both keys, so an older release can still
-	// collect it. The next release writes batchKey only (batchKeys).
+	// collect it (legacyWrites).
 	legacyBatchKey = "saige_key"
 	// metaCount names the handle field that records the request count.
 	metaCount = "count"
@@ -435,9 +435,18 @@ func (v *VertexBatch) Submit(ctx context.Context, reqs []types.BatchRequest, opt
 		Meta: map[string]string{metaCount: strconv.Itoa(len(reqs)), "output": output}}, nil
 }
 
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), a batch request
+// carries its custom ID under legacyBatchKey too, which an older release
+// reads. The next release sets it to false. Both releases read both names.
+const legacyWrites = true
+
 // batchKeys is the metadata or labels that carry a request's custom ID:
-// batchKey and, in this release, legacyBatchKey.
+// batchKey and, while legacyWrites holds, legacyBatchKey.
 func batchKeys(id string) map[string]string {
+	if !legacyWrites {
+		return map[string]string{batchKey: id}
+	}
 	return map[string]string{batchKey: id, legacyBatchKey: id}
 }
 

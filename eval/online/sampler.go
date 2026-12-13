@@ -27,14 +27,27 @@ const DefaultSuite = "online"
 const DefaultChannel = "humagen.eval.online"
 
 // LegacyChannel is the name DefaultChannel had before the Humagen rename.
-// On DefaultChannel, [Sampler.Watch] listens and, in this release,
+// On DefaultChannel, [Sampler.Watch] listens on both and, in this release,
 // [Announce] publishes on both, so watchers and announcers of an older
-// release still meet this one. The next release announces on DefaultChannel
-// only.
+// release still meet this one (legacyWrites).
 const LegacyChannel = "saige.eval.online"
 
-// channels are the channels Announce publishes on and Watch listens on for
-// channel.
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), [Announce] on
+// DefaultChannel publishes on LegacyChannel too, where watchers of an older
+// release listen. The next release sets it to false. Both releases read both
+// names.
+const legacyWrites = true
+
+// announceChannels are the channels Announce publishes on for channel.
+func announceChannels(channel string) []string {
+	if cs := channels(channel); legacyWrites || len(cs) == 1 {
+		return cs
+	}
+	return []string{DefaultChannel}
+}
+
+// channels are the channels Watch listens on for channel.
 func channels(channel string) []string {
 	if channel == "" || channel == DefaultChannel {
 		return []string{DefaultChannel, LegacyChannel}

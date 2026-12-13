@@ -39,10 +39,17 @@ var (
 const DefaultChannel = "humagen.batch"
 
 // LegacyChannel is the name DefaultChannel had before the Humagen rename.
-// A Runner on DefaultChannel listens and, in this release, publishes on
-// both, so it and a process of an older release wake each other. The next
-// release publishes on DefaultChannel only.
+// A Runner on DefaultChannel listens on both and, in this release, publishes
+// on both, so it and a process of an older release wake each other
+// (legacyWrites).
 const LegacyChannel = "saige.batch"
+
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), a Runner on
+// DefaultChannel publishes on LegacyChannel too, where processes of an older
+// release listen. The next release sets it to false. Both releases read both
+// names.
+const legacyWrites = true
 
 // Runner manages durable batch jobs on one BatchProvider. It is safe for
 // concurrent use. See the package documentation for the guarantees.
@@ -387,15 +394,20 @@ func (r *Runner) publish(ctx context.Context, job Job) {
 	if r.notifier == nil {
 		return
 	}
-	for _, c := range r.channels() {
+	publish := r.channels()
+	if !legacyWrites {
+		publish = []string{r.channel}
+	}
+	for _, c := range publish {
 		if err := r.notifier.Publish(ctx, c, []byte(job.ID)); err != nil {
 			r.logger.Warn("batch: notify", "job", job.ID, "channel", c, "error", err)
 		}
 	}
 }
 
-// channels are the channels a runner publishes on and Wait wakes on: the
-// runner's channel, and LegacyChannel too when that is DefaultChannel.
+// channels are the channels Wait wakes on, and while legacyWrites holds the
+// channels a runner publishes on: the runner's channel, and LegacyChannel
+// too when that is DefaultChannel.
 func (r *Runner) channels() []string {
 	if r.channel == DefaultChannel {
 		return []string{DefaultChannel, LegacyChannel}

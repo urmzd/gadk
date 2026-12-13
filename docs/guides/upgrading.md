@@ -59,7 +59,7 @@ These names stay because stored data, in-flight runs or processes of an older re
 - The JSON field `saige_accounting_id` in `run.usage.v1` events. A new name is a breaking change to the body, so a new type.
 - The extractor name `saige-extract` in `resolve.DefaultExtract`. It keys every stored extraction and appears in prompts.
 
-Each rename above takes two releases, as `definition.WriteAPIVersion` did in v0.80.0: this release reads both names and writes the old one, or both where a duplicate is harmless. The next release writes only the new names. Roll back no further than this release once the next one has written anything.
+Each rename above takes two releases, as `definition.WriteAPIVersion` did in v0.80.0: this release reads both names and writes the old one, or both where a duplicate is harmless. The next release writes only the new names. In each package one constant, `legacyWrites`, decides every write, so the next release flips it in `agent/durable/workflow`, `agent/batch`, `agent/durable/local`, `eval/online`, `agent/memory`, `agent/provider/google` and `agent/provider/openai` and changes nothing else. Roll back no further than this release once the next one has written anything.
 
 `internal/namecheck` fails on a new `saige` or `fiber` outside its allowlist.
 

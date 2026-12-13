@@ -17,14 +17,27 @@ import (
 const SignalChannel = "humagen.durable.local"
 
 // LegacySignalChannel is the name SignalChannel had before the Humagen
-// rename. Await listens and, in this release, an Engine announces on both,
-// so it and a process of an older release wake each other. The next release
-// announces on SignalChannel only.
+// rename. Await listens on both and, in this release, an Engine announces
+// on both, so it and a process of an older release wake each other
+// (legacyWrites).
 const LegacySignalChannel = "saige.durable.local"
 
-// signalChannels are the channels an Engine announces on and Await listens
-// on.
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), an Engine
+// announces on LegacySignalChannel too, where waiters of an older release
+// listen. The next release sets it to false. Both releases read both names.
+const legacyWrites = true
+
+// signalChannels are the channels Await listens on.
 var signalChannels = []string{SignalChannel, LegacySignalChannel}
+
+// announceChannels are the channels an Engine announces on.
+func announceChannels() []string {
+	if legacyWrites {
+		return signalChannels
+	}
+	return signalChannels[:1]
+}
 
 // Signal kinds.
 const (
@@ -68,7 +81,7 @@ func signal(ctx context.Context, n types.Notifier, sig Signal) error {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), signalTimeout)
 	defer cancel()
-	for _, c := range signalChannels {
+	for _, c := range announceChannels() {
 		if err := n.Publish(ctx, c, raw); err != nil {
 			return fmt.Errorf("%w: %w", ErrSignal, err)
 		}

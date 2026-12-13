@@ -23,7 +23,7 @@ func Announce(ctx context.Context, n types.Notifier, channel string, ref Ref) er
 	if err != nil {
 		return err
 	}
-	for _, c := range channels(channel) {
+	for _, c := range announceChannels(channel) {
 		if err := n.Publish(ctx, c, payload); err != nil {
 			return err
 		}

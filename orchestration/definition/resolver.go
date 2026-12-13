@@ -87,6 +87,9 @@ type Loaded struct {
 	// so a stale stored hash does not fail the run. The application should
 	// migrate the record or log it.
 	PolicyHashStale bool
+	// StoredPolicyHash is the PolicyHash the root's record stores, as read.
+	// Verify does not trust it; Pin.PolicyHash is the hash of the policy.
+	StoredPolicyHash string
 }
 
 // Resolver turns names into pins and pins back into agents, over one
@@ -310,5 +313,8 @@ func (r *Resolver) Verify(ctx context.Context, tenant string, pin Pin) (Loaded, 
 	if !slices.Equal(subagentVersions(res), pin.Subagents) {
 		return fail("the sub-agents resolve to other versions than the run pinned")
 	}
-	return Loaded{Pin: pin, Agent: tree[0], PolicyHashStale: root.PolicyHash != policyHash}, nil
+	return Loaded{
+		Pin: pin, Agent: tree[0],
+		PolicyHashStale: root.PolicyHash != policyHash, StoredPolicyHash: root.PolicyHash,
+	}, nil
 }

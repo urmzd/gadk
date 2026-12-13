@@ -14,12 +14,18 @@ import (
 // new domain, never a redefinition of this one.
 //
 // Changing this value, or the encoding Hash writes, changes the hash of
-// every policy. Every Record.PolicyHash an application already stored then
-// goes stale, and so does every Pin.PolicyHash of a run in flight. The SDK
-// checks the policy itself, never the stored hash, so a stale stored hash
-// does not fail a run, but each application needs a migration that rewrites
-// its stored hashes. TestPolicyHashGolden pins the current value so the
-// change is never made by accident.
+// every policy. Two things go stale:
+//
+//   - Every Record.PolicyHash an application already stored. Verify checks
+//     the policy itself, not the stored hash, so only this is tolerated: it
+//     sets Loaded.PolicyHashStale. Each application still needs a migration
+//     that rewrites its stored hashes.
+//   - Every Pin.PolicyHash of a run in flight. Verify recomputes the hash
+//     under the new domain, so those runs fail terminally with ErrPin. A
+//     change needs the runs drained first, or a legacy-pin path.
+//
+// TestPolicyHashGolden pins the current value so the change is never made
+// by accident.
 const PolicyDomain = "orchestration/policy/v1"
 
 // Conditions FallbackOn may name.

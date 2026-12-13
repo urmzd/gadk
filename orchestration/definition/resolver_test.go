@@ -244,6 +244,9 @@ func TestVerifyHoldsForALegacyStoredPolicyHash(t *testing.T) {
 	if !loaded.PolicyHashStale {
 		t.Error("verify did not report the stale stored policy hash")
 	}
+	if want := legacyPolicyHash(t, stored.Policy); loaded.StoredPolicyHash != want {
+		t.Errorf("stored policy hash %s, want the legacy %s", loaded.StoredPolicyHash, want)
+	}
 
 	fresh, err := definition.NewResolver(src, definition.Checks{}).Verify(ctx, "acme", pin)
 	if err != nil {

@@ -1249,6 +1249,14 @@ func (r *Runtime) pinned(ctx context.Context, in Input) (definition.Loaded, erro
 	if err != nil {
 		return definition.Loaded{}, fmt.Errorf("runtime: agent %q version %s: %w", in.Subscriber, in.Pin.Version, err)
 	}
+	if loaded.PolicyHashStale {
+		// The policy matched the pin, so the run goes on. The record still
+		// stores a hash from an older PolicyDomain and needs migrating.
+		r.logger.Warn("orchestration/runtime: the definition record stores a stale policy hash; migrate it",
+			"agent", loaded.Pin.Name+"@"+loaded.Pin.Version,
+			"stored_policy_hash", loaded.StoredPolicyHash,
+			"policy_hash", loaded.Pin.PolicyHash)
+	}
 	return loaded, nil
 }
 

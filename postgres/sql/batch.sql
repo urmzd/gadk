@@ -1,3 +1,5 @@
+-- The saige_ names are from before the Humagen rename. Existing databases hold
+-- these rows, so they keep their names.
 CREATE TABLE IF NOT EXISTS saige_batch_jobs (
     id         TEXT PRIMARY KEY,
     provider   TEXT NOT NULL,

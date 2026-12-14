@@ -40,6 +40,10 @@ type Frame struct {
 	consumed map[string]bool
 	counts   map[string]int
 	active   []string // stack of record keys currently executing (nested calls)
+	// renamed holds the scoped names of renamed calls (Renamed); pending
+	// is the scoped name Renamed prepared for the next call.
+	renamed map[string]bool
+	pending string
 }
 
 // NewFrame builds the frame for one claimed attempt from the run's records
@@ -61,6 +65,7 @@ func NewFrame(runID string, attempt int, lgr ledger.Ledger, codec run.Codec, rec
 		memo:     memo,
 		consumed: make(map[string]bool, len(records)),
 		counts:   make(map[string]int),
+		renamed:  make(map[string]bool),
 	}
 }
 
@@ -109,34 +114,99 @@ func (f *Frame) Unconsumed() []string {
 // children's calls never happen on replay — if children shared the parent's
 // counter space, every later same-name call would silently shift by the
 // skipped occurrences. Scoping makes the skipped subtree self-contained.
-func (f *Frame) nextKey(kind run.Kind, name, userKey string) string {
+//
+// A plain call to a name a renamed call uses under the same parent fails
+// with run.ErrNonDeterministic: the renamed call's shared occurrence number
+// would shift the plain call's key (Renamed).
+func (f *Frame) nextKey(kind run.Kind, name, userKey string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	prefix := ""
+	pending := f.pending
+	f.pending = ""
+	if userKey != "" {
+		return f.prefix() + "k:" + userKey, nil
+	}
+	scoped := f.scoped(kind, name)
+	if f.renamed[scoped] && pending != scoped {
+		return "", fmt.Errorf("replay: %s %q is also the name of a renamed call under the same parent: %w", kind, name, run.ErrNonDeterministic)
+	}
+	n := f.counts[scoped]
+	f.counts[scoped] = n + 1
+	return scoped + "#" + strconv.Itoa(n), nil
+}
+
+// prefix is the executing parent's key and a slash, or "" at the top level.
+// f.mu must be held.
+func (f *Frame) prefix() string {
 	if n := len(f.active); n > 0 {
 		// The innermost active key already embeds its full ancestry
 		// ("a#0/b#1"), so it alone is the prefix — joining the stack
 		// would double every ancestor segment.
-		prefix = f.active[n-1] + "/"
+		return f.active[n-1] + "/"
 	}
-	if userKey != "" {
-		return prefix + "k:" + userKey
-	}
-	base := name
+	return ""
+}
+
+// scoped is the key of a call to name before its occurrence: events are
+// namespaced ("event:<name>"), and every key is under its parent's. f.mu
+// must be held.
+func (f *Frame) scoped(kind run.Kind, name string) string {
 	if kind == run.KindEvent {
-		base = "event:" + name
+		return f.prefix() + "event:" + name
 	}
-	scoped := prefix + base
-	n := f.counts[scoped]
-	f.counts[scoped] = n + 1
-	return scoped + "#" + strconv.Itoa(n)
+	return f.prefix() + name
+}
+
+// Renamed prepares the next call of kind to a step or event known by two
+// names while it is renamed, and returns the name to make the call under.
+//
+// The call takes one occurrence number k shared by both names: the next
+// after every earlier call to either name under the executing parent. It
+// replays name#k or alias#k, the one recorded first when the history holds
+// both (name on a tie), so a record that arrives later never changes a
+// replay; with neither, it records name#k. Both counters move past k, so a
+// later call never reads this one's record under the other name, and the
+// other name's record for k counts as consumed: it is a duplicate, not a
+// call a code change removed.
+//
+// No other call under the same parent may use name or alias. The shared
+// number would shift that call's key, so such a call fails with
+// run.ErrNonDeterministic: a plain call before a renamed one leaves the
+// two counters apart, and a plain call after one is refused by Do.
+func (f *Frame) Renamed(kind run.Kind, name, alias string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sn, sa := f.scoped(kind, name), f.scoped(kind, alias)
+	if f.counts[sn] != f.counts[sa] {
+		return "", fmt.Errorf("replay: %s %q and %q of a renamed call are also used by another call under the same parent: %w", kind, name, alias, run.ErrNonDeterministic)
+	}
+	k := f.counts[sn]
+	kn, ka := sn+"#"+strconv.Itoa(k), sa+"#"+strconv.Itoa(k)
+	recN, hitN := f.memo[kn]
+	recA, hitA := f.memo[ka]
+	chosen, scoped, other := name, sn, ka
+	if hitA && (!hitN || recA.RecordedAt.Before(recN.RecordedAt)) {
+		chosen, scoped, other = alias, sa, kn
+	}
+	if _, ok := f.memo[other]; ok {
+		f.consumed[other] = true
+	}
+	// Do takes chosen#k next; the other name is already past k.
+	f.counts[sn], f.counts[sa] = k+1, k+1
+	f.counts[scoped] = k
+	f.renamed[sn], f.renamed[sa] = true, true
+	f.pending = scoped
+	return chosen, nil
 }
 
 // Do executes one wrapped call under replay semantics. input must already be
 // marshaled (hashed for activities; nil for steps and events). fn is nil for
 // events — an event is a read, and its absence parks the run.
 func (f *Frame) Do(ctx context.Context, kind run.Kind, name, userKey string, input []byte, fn func(context.Context) ([]byte, error)) ([]byte, error) {
-	key := f.nextKey(kind, name, userKey)
+	key, err := f.nextKey(kind, name, userKey)
+	if err != nil {
+		return nil, err
+	}
 
 	inputHash := ""
 	if kind == run.KindActivity {

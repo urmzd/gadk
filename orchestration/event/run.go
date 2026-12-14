@@ -406,7 +406,9 @@ type RunUsage struct {
 }
 
 // UsageCall is the body of run.usage.v1 (was usage.call): one model call.
-// Readers that sum them key them by AccountingID.
+// Readers that sum them key them by AccountingID. CallID keeps its JSON name
+// from before the Humagen rename: a new name is a breaking change to the
+// body, so it would be a new type, run.usage.v2.
 type UsageCall struct {
 	AccountingID       string         `json:"accounting_id"`
 	CallID             string         `json:"saige_accounting_id,omitempty"`

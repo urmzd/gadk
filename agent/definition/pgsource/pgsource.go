@@ -4,6 +4,10 @@
 // trigger that announces every change on Channel, so a registry watching
 // through a postgres.Notifier reloads when any process, or plain SQL,
 // changes a row.
+//
+// The table, its trigger and Channel keep their names from before the
+// Humagen rename. Existing databases hold the rows and run the trigger, and
+// processes of an older release read and listen under these names.
 package pgsource
 
 import (

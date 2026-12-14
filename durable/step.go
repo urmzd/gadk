@@ -44,3 +44,37 @@ func Step[O any](ctx context.Context, name string, fn func(context.Context) (O, 
 	}
 	return out, nil
 }
+
+// StepRenamed is Step for a step known by two names while it is renamed.
+// Each call takes one occurrence number shared by both names, and replays
+// its record under name or alias, whichever the run recorded first, so it
+// does not run again; with neither, it records name. See
+// replay.Frame.Renamed.
+//
+// A rename takes two releases, so that processes of both releases share
+// runs during a rolling deploy or a rollback. In the first, name is the old
+// name and alias the new one: older processes replay what this one records,
+// and this one replays what the next one records. In the second, name is
+// the new name and alias the old one. Drop alias once no run recorded under
+// it can resume.
+//
+// No other step under the same parent may use name or alias: such a call
+// fails the run with run.ErrNonDeterministic.
+func StepRenamed[O any](ctx context.Context, name, alias string, fn func(context.Context) (O, error)) (O, error) {
+	n, err := recordedName(ctx, run.KindStep, name, alias)
+	if err != nil {
+		var zero O
+		return zero, err
+	}
+	return Step(ctx, n, fn)
+}
+
+// recordedName prepares the next call of kind under name and alias and
+// returns the name to make it under.
+func recordedName(ctx context.Context, kind run.Kind, name, alias string) (string, error) {
+	f, ok := replay.FromContext(ctx)
+	if !ok || alias == "" {
+		return name, nil
+	}
+	return f.Renamed(kind, name, alias)
+}

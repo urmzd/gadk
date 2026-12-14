@@ -24,10 +24,36 @@ const DefaultSuite = "online"
 
 // DefaultChannel is the notifier channel [Announce] and [Sampler.Watch]
 // use when none is given.
-//
-// It keeps the name it had before the Humagen rename, so processes of both
-// versions hear each other during a rolling deploy.
-const DefaultChannel = "saige.eval.online"
+const DefaultChannel = "humagen.eval.online"
+
+// LegacyChannel is the name DefaultChannel had before the Humagen rename.
+// On DefaultChannel, [Sampler.Watch] listens on both and, in this release,
+// [Announce] publishes on both, so watchers and announcers of an older
+// release still meet this one (legacyWrites).
+const LegacyChannel = "saige.eval.online"
+
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), [Announce] on
+// DefaultChannel publishes on LegacyChannel too, where watchers of an older
+// release listen. The next release sets it to false. Both releases read both
+// names.
+const legacyWrites = true
+
+// announceChannels are the channels Announce publishes on for channel.
+func announceChannels(channel string) []string {
+	if cs := channels(channel); legacyWrites || len(cs) == 1 {
+		return cs
+	}
+	return []string{DefaultChannel}
+}
+
+// channels are the channels Watch listens on for channel.
+func channels(channel string) []string {
+	if channel == "" || channel == DefaultChannel {
+		return []string{DefaultChannel, LegacyChannel}
+	}
+	return []string{channel}
+}
 
 // Filter selects the records a [Sampler] considers. Zero fields match
 // everything; set fields must all match.

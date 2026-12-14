@@ -57,7 +57,9 @@ var requiredExtensions = []requiredExtension{
 }
 
 // migrationLockKey names the session advisory lock that serializes
-// RunMigrations across processes sharing one database.
+// RunMigrations across processes sharing one database. It keeps its name
+// from before the Humagen rename: a process of an older release takes the
+// lock under this name, and a new name would let both migrate at once.
 const migrationLockKey = "saige.migrations"
 
 const defaultEmbeddingDim = 768

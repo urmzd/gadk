@@ -154,15 +154,18 @@ jobs:
     # Colima exercises its Docker VM on this Intel runner. Hosted arm64
     # runners do not support the virtualization needed by Colima.
     runs-on: macos-15-intel
-    timeout-minutes: 20
+    # Homebrew can spend 15 minutes building Go, Lima and Docker from
+    # source on Intel. Leave time for the VM to boot and the tests to run.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Install Colima and Docker
+        run: brew install colima docker
       - name: Start the Docker VM
         run: |
-          brew install colima docker
           colima start --runtime docker
           docker info
       - name: Conformance suite under runc

@@ -188,7 +188,18 @@ func (m requestMapper) assistantBlocks(mi int, v types.AssistantMessage) ([]anth
 		case types.TextPart:
 			out = append(out, anthropic.NewTextBlock(bc.Text))
 		case types.ToolCallPart:
-			out = append(out, anthropic.NewToolUseBlock(bc.ID, bc.Arguments, bc.Name))
+			// The wire codec omits empty maps and decodes numbers as
+			// json.Number. Send an object even after a checkpoint and
+			// preserve number tokens through the provider's encoder.
+			args := bc.Arguments
+			if args == nil {
+				args = map[string]any{}
+			}
+			input, err := json.Marshal(args)
+			if err != nil {
+				return nil, partError(path, c, types.ErrInvalidRequest, "invalid tool input")
+			}
+			out = append(out, anthropic.NewToolUseBlock(bc.ID, json.RawMessage(input), bc.Name))
 		case types.ServerToolCallPart:
 			if name, ok := replay[bc.ID]; ok {
 				input := any(bc.Input)

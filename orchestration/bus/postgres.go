@@ -991,6 +991,12 @@ func (h *pgHub) wait(ctx context.Context, conn *pgx.Conn) (*pgconn.Notification,
 	go func() {
 		select {
 		case <-h.changed:
+			if ctx.Err() != nil {
+				// This connection is closing; the one listening after
+				// it needs the news.
+				signal(h.changed)
+				return
+			}
 			changed.Store(true)
 			cancel()
 		case <-stop:

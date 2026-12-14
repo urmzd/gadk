@@ -454,7 +454,11 @@ func TestWatchScoresAnnouncedRuns(t *testing.T) {
 	announce(ids[3])
 	announce(ids[3]) // a repeat is scored once
 	announce(ids[1]) // not the end of a run
-	announce(ids[7])
+	// A process of a release before the Humagen rename announces on the
+	// legacy channel, and the run is still scored.
+	if err := online.Announce(ctx, n, online.LegacyChannel, online.Ref{Conversation: "conv-1", Node: string(ids[7])}); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		select {
 		case <-scored:
@@ -550,5 +554,34 @@ func TestJudgeOutageIsInconclusive(t *testing.T) {
 	}
 	if len(cases) != 0 {
 		t.Fatalf("promoted %d cases from a judge outage: %+v", len(cases), cases)
+	}
+}
+
+// In this release Announce publishes on DefaultChannel and LegacyChannel, so
+// a watcher of a release before the Humagen rename still hears it.
+func TestAnnounceOnBothChannels(t *testing.T) {
+	ctx := context.Background()
+	n := notify.NewMemory(4)
+	defer n.Close(ctx)
+	var subs []<-chan types.Notification
+	for _, c := range []string{online.DefaultChannel, online.LegacyChannel} {
+		ch, cancel, err := n.Subscribe(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cancel()
+		subs = append(subs, ch)
+	}
+	for _, channel := range []string{"", online.DefaultChannel} {
+		if err := online.Announce(ctx, n, channel, online.Ref{Conversation: "c", Node: "n"}); err != nil {
+			t.Fatal(err)
+		}
+		for i, ch := range subs {
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Announce(%q) did not reach subscriber %d", channel, i)
+			}
+		}
 	}
 }

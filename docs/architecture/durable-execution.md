@@ -72,6 +72,7 @@ A modified argument map becomes the approved call's arguments.
 Set `Engine.Notifier` to announce state changes on the `local.SignalChannel` channel.
 `Decide`, `Router.Reply`, a worker's `Reply`, `Append`, `Cancel`, and the end of `Run` each publish a `local.Signal` after they save.
 `Engine.Await(ctx, id, ready)` subscribes, reads the run, and returns when `ready` accepts the state; it reads again after each signal for that run.
+In this release an engine also announces, and `Await` also listens, on `local.LegacySignalChannel`, the channel's name before the Humagen rename, so processes of an older release and this one wake each other.
 It reads once after subscribing, so a change saved before the call is not missed.
 `local.Resumable` accepts a run that has new input, or a suspended run that received a reply or input after it suspended.
 

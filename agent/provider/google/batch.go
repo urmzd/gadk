@@ -31,7 +31,12 @@ const (
 	inlineMaxBytes = 19 << 20
 	// batchKey is the metadata key (Gemini API) and request label (Vertex
 	// AI) that carries a request's custom ID.
-	batchKey = "saige_key"
+	batchKey = "humagen_key"
+	// legacyBatchKey is batchKey before the Humagen rename. A batch an
+	// older release submitted carries it, so results still read it, and in
+	// this release a batch carries both keys, so an older release can still
+	// collect it (legacyWrites).
+	legacyBatchKey = "saige_key"
 	// metaCount names the handle field that records the request count.
 	metaCount = "count"
 	// maxScan bounds the jobs FindBatch lists.
@@ -68,7 +73,7 @@ func (a *Adapter) Submit(ctx context.Context, reqs []types.BatchRequest, opts ty
 		if err != nil {
 			return types.BatchHandle{}, fmt.Errorf("request %s: %w", r.CustomID, err)
 		}
-		inline[i] = &genai.InlinedRequest{Contents: contents, Config: config, Metadata: map[string]string{batchKey: r.CustomID}}
+		inline[i] = &genai.InlinedRequest{Contents: contents, Config: config, Metadata: batchKeys(r.CustomID)}
 		raw, err := json.Marshal(inline[i])
 		if err != nil {
 			return types.BatchHandle{}, fmt.Errorf("request %s: encode: %w", r.CustomID, err)
@@ -146,7 +151,7 @@ func (a *Adapter) Results(ctx context.Context, h types.BatchHandle) iter.Seq2[ty
 			return
 		}
 		for _, r := range job.Dest.InlinedResponses {
-			res := types.BatchResult{CustomID: r.Metadata[batchKey]}
+			res := types.BatchResult{CustomID: customID(r.Metadata)}
 			fillResult(&res, a.model, r.Response, r.Error, outcome)
 			if !yield(res, nil) {
 				return
@@ -430,10 +435,34 @@ func (v *VertexBatch) Submit(ctx context.Context, reqs []types.BatchRequest, opt
 		Meta: map[string]string{metaCount: strconv.Itoa(len(reqs)), "output": output}}, nil
 }
 
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), a batch request
+// carries its custom ID under legacyBatchKey too, which an older release
+// reads. The next release sets it to false. Both releases read both names.
+const legacyWrites = true
+
+// batchKeys is the metadata or labels that carry a request's custom ID:
+// batchKey and, while legacyWrites holds, legacyBatchKey.
+func batchKeys(id string) map[string]string {
+	if !legacyWrites {
+		return map[string]string{batchKey: id}
+	}
+	return map[string]string{batchKey: id, legacyBatchKey: id}
+}
+
+// customID is the custom ID a result's metadata or labels carry, under
+// batchKey or, for a batch an older release submitted, legacyBatchKey.
+func customID(m map[string]string) string {
+	if id, ok := m[batchKey]; ok {
+		return id
+	}
+	return m[legacyBatchKey]
+}
+
 // restRequest is the REST form of a GenerateContentRequest, which batch
 // prediction reads from each input line.
 func restRequest(contents []*genai.Content, c *genai.GenerateContentConfig, key string) map[string]any {
-	req := map[string]any{"contents": contents, "labels": map[string]string{batchKey: key}}
+	req := map[string]any{"contents": contents, "labels": batchKeys(key)}
 	if c.SystemInstruction != nil {
 		req["systemInstruction"] = c.SystemInstruction
 	}
@@ -524,7 +553,7 @@ func (v *VertexBatch) Results(ctx context.Context, h types.BatchHandle) iter.Seq
 					yield(types.BatchResult{}, fmt.Errorf("google: decode batch result: %w", err))
 					return false
 				}
-				res := types.BatchResult{CustomID: l.Request.Labels[batchKey]}
+				res := types.BatchResult{CustomID: customID(l.Request.Labels)}
 				var jobErr *genai.JobError
 				if l.Status != "" {
 					jobErr = &genai.JobError{Message: l.Status}

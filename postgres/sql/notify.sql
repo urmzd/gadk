@@ -1,3 +1,5 @@
+-- The saige_ names are from before the Humagen rename. Existing databases hold
+-- these tables, so they keep their names.
 CREATE TABLE IF NOT EXISTS saige_notifications (
     id         BIGSERIAL PRIMARY KEY,
     channel    TEXT NOT NULL,

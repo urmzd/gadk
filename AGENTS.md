@@ -187,3 +187,4 @@ Angular conventional commits enforced by gitit:
 - Table-driven tests with comprehensive mocks
 - `slog.Logger` for structured logging
 - No abbreviations except established ones (KG, RAG, BM25, RRF, MMR)
+- The retired names `saige` and `fiber` do not come back. A stored or in-flight name that still holds one is renamed with a reader for the old name, or kept on the allowlist in `internal/namecheck` with its reason; that test fails on any other.

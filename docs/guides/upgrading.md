@@ -104,6 +104,12 @@ FROM (SELECT DISTINCT tenant FROM orchestration_events WHERE tseq < 0) t;
 
 Use the retention the bus runs with (`WithRetention`) in place of 1024.
 
+## Consumer groups can split a tenant into parts
+
+Additive. `bus.Subscription` gains `Partitions` and `Partition`. Zero, the value every existing subscription has, reads the whole tenant as before. With `Partitions` from 2 to `bus.MaxPartitions` (256), a subscription reads one part, from 0: an event's part comes from its run, or from its channel when it has no run (`bus.PartitionOf`). A consumer group keeps one lease and one cursor per part, under the group's name with the part, so several members read one tenant at once. A part seen for the first time starts at the lowest cursor the group keeps on the tenant. Dead events stay per group and tenant. `Migrate` adds the SQL function `orchestration_event_part`, which picks the same part as `bus.PartitionOf`.
+
+Turning parts on for a group in a running deployment: stop every member that reads the tenant whole before members read it in parts, or both handle the same events while they overlap.
+
 ## Fallback after a model configuration rejection
 
 Default fallback and routing policies try the next model when a model's local

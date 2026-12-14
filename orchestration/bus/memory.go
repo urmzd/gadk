@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -256,17 +257,20 @@ func (m *Memory) Consume(ctx context.Context, group string, sub Subscription) (G
 
 // claim implements leases. A group seen for the first time starts at the
 // oldest event retained.
-func (m *Memory) claim(ctx context.Context, group, tenant, owner string, ttl time.Duration) (uint64, bool, error) {
+func (m *Memory) claim(ctx context.Context, group, lease, tenant, owner string, ttl time.Duration) (uint64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
 	now := m.opts.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	k := groupKey{group, tenant}
+	k := groupKey{lease, tenant}
 	l := m.groups[k]
 	if l == nil {
 		l = &memLease{}
+		if lease != group {
+			l.cursor = m.lowestCursor(group, tenant)
+		}
 		m.groups[k] = l
 	}
 	if l.owner != owner && l.owner != "" && !now.After(l.until) {
@@ -276,14 +280,32 @@ func (m *Memory) claim(ctx context.Context, group, tenant, owner string, ttl tim
 	return l.cursor, true, nil
 }
 
+// lowestCursor is the lowest cursor group keeps on tenant, whole or in
+// parts, zero when it keeps none. Callers hold m.mu.
+func (m *Memory) lowestCursor(group, tenant string) uint64 {
+	var (
+		low   uint64
+		found bool
+	)
+	for k, l := range m.groups {
+		if k.tenant != tenant || (k.group != group && !strings.HasPrefix(k.group, group+partSeparator)) {
+			continue
+		}
+		if !found || l.cursor < low {
+			low, found = l.cursor, true
+		}
+	}
+	return low
+}
+
 // commit implements leases.
-func (m *Memory) commit(ctx context.Context, group, tenant, owner string, pos uint64) (bool, error) {
+func (m *Memory) commit(ctx context.Context, lease, tenant, owner string, pos uint64) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	l := m.groups[groupKey{group, tenant}]
+	l := m.groups[groupKey{lease, tenant}]
 	if l == nil || l.owner != owner {
 		return false, nil
 	}
@@ -292,10 +314,10 @@ func (m *Memory) commit(ctx context.Context, group, tenant, owner string, pos ui
 }
 
 // release implements leases.
-func (m *Memory) release(_ context.Context, group, tenant, owner string) error {
+func (m *Memory) release(_ context.Context, lease, tenant, owner string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if l := m.groups[groupKey{group, tenant}]; l != nil && l.owner == owner {
+	if l := m.groups[groupKey{lease, tenant}]; l != nil && l.owner == owner {
 		l.owner, l.until = "", time.Time{}
 	}
 	return nil
@@ -422,7 +444,7 @@ func (m *Memory) Lag(ctx context.Context, group string, sub Subscription) (Lag, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := Lag{Group: group, Tenant: sub.Tenant, Top: m.tops[sub.Tenant], Dead: len(m.dead[groupKey{group, sub.Tenant}])}
-	if l := m.groups[groupKey{group, sub.Tenant}]; l != nil {
+	if l := m.groups[groupKey{leaseName(group, sub), sub.Tenant}]; l != nil {
 		out.Cursor = l.cursor
 	}
 	if sub.matchesNothing() {

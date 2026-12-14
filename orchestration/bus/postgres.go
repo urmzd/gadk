@@ -145,6 +145,12 @@ RETURNS text LANGUAGE sql STABLE AS $$
 	SELECT 'orchestration_events.' || to_hex(hashtextextended(current_schema() || ':' || p_tenant, 0))
 $$;
 
+CREATE OR REPLACE FUNCTION orchestration_event_part(p_run text, p_channel text, p_parts int)
+RETURNS int LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+	SELECT ((('x' || encode(substr(sha256(convert_to(CASE WHEN p_run <> '' THEN p_run ELSE p_channel END, 'UTF8')), 1, 8), 'hex'))::bit(64)::bigint
+		& 9223372036854775807) % p_parts)::int
+$$;
+
 CREATE OR REPLACE FUNCTION orchestration_event_append(p_tenant text, p_channel text, p_type text, p_run text, p_seq bigint, p_event_id text, p_body text)
 RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE
@@ -314,6 +320,9 @@ type Postgres struct {
 	opts      options
 	hub       *pgHub
 	commits   *pgCommits
+	// parts holds the part leases known to have a row, so a renewal does
+	// not look for one again.
+	parts sync.Map
 
 	mu    sync.Mutex
 	swept time.Time
@@ -579,38 +588,74 @@ func (p *Postgres) Consume(ctx context.Context, group string, sub Subscription) 
 
 // claim implements leases. A group seen for the first time starts at the
 // oldest event retained.
-func (p *Postgres) claim(ctx context.Context, group, tenant, owner string, ttl time.Duration) (uint64, bool, error) {
+func (p *Postgres) claim(ctx context.Context, group, lease, tenant, owner string, ttl time.Duration) (uint64, bool, error) {
+	if lease != group {
+		key := lease + "\x00" + tenant
+		if _, known := p.parts.Load(key); !known {
+			cursor, ok, err := p.claimNewPart(ctx, group, lease, tenant, owner, ttl)
+			if err != nil {
+				return 0, false, err
+			}
+			p.parts.Store(key, struct{}{})
+			if ok {
+				return cursor, true, nil
+			}
+		}
+	}
 	var cursor int64
 	err := p.pool.QueryRow(ctx, `INSERT INTO orchestration_consumers ("group", tenant, cursor, owner, lease_until)
 VALUES ($1, $2, 0, $3, now() + $4 * interval '1 millisecond')
 ON CONFLICT ("group", tenant) DO UPDATE SET owner = EXCLUDED.owner, lease_until = EXCLUDED.lease_until
 WHERE orchestration_consumers.owner = EXCLUDED.owner OR orchestration_consumers.owner = '' OR orchestration_consumers.lease_until < now()
-RETURNING cursor`, group, tenant, owner, ttl.Milliseconds()).Scan(&cursor)
+RETURNING cursor`, lease, tenant, owner, ttl.Milliseconds()).Scan(&cursor)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return 0, false, nil
 	case err != nil:
-		return 0, false, fmt.Errorf("bus: claim %s for %s: %w", group, tenant, err)
+		return 0, false, fmt.Errorf("bus: claim %s for %s: %w", lease, tenant, err)
+	}
+	return uint64(cursor), true, nil //nolint:gosec // bus positions are BIGSERIAL ids, never negative
+}
+
+// claimNewPart takes the lease on one part of a tenant that has no row yet,
+// starting it at the lowest cursor group keeps on the tenant, whole or in
+// parts. ok is false when the row exists already; the ordinary claim
+// decides then. The lowest cursor is looked for only when no row exists,
+// once per part.
+func (p *Postgres) claimNewPart(ctx context.Context, group, lease, tenant, owner string, ttl time.Duration) (uint64, bool, error) {
+	var cursor int64
+	err := p.pool.QueryRow(ctx, `INSERT INTO orchestration_consumers ("group", tenant, cursor, owner, lease_until)
+SELECT $1, $2, COALESCE((SELECT min(c.cursor) FROM orchestration_consumers c
+	WHERE c.tenant = $2 AND (c."group" = $5 OR starts_with(c."group", $5 || $6))), 0),
+	$3, now() + $4 * interval '1 millisecond'
+WHERE NOT EXISTS (SELECT 1 FROM orchestration_consumers WHERE "group" = $1 AND tenant = $2)
+ON CONFLICT ("group", tenant) DO NOTHING
+RETURNING cursor`, lease, tenant, owner, ttl.Milliseconds(), group, partSeparator).Scan(&cursor)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return 0, false, nil
+	case err != nil:
+		return 0, false, fmt.Errorf("bus: claim %s for %s: %w", lease, tenant, err)
 	}
 	return uint64(cursor), true, nil //nolint:gosec // bus positions are BIGSERIAL ids, never negative
 }
 
 // commit implements leases.
-func (p *Postgres) commit(ctx context.Context, group, tenant, owner string, pos uint64) (bool, error) {
+func (p *Postgres) commit(ctx context.Context, lease, tenant, owner string, pos uint64) (bool, error) {
 	tag, err := p.pool.Exec(ctx, `UPDATE orchestration_consumers SET cursor = GREATEST(cursor, $4)
-WHERE "group" = $1 AND tenant = $2 AND owner = $3`, group, tenant, owner, int64(pos)) //nolint:gosec // bus positions are BIGSERIAL ids, never negative
+WHERE "group" = $1 AND tenant = $2 AND owner = $3`, lease, tenant, owner, int64(pos)) //nolint:gosec // bus positions are BIGSERIAL ids, never negative
 	if err != nil {
-		return false, fmt.Errorf("bus: commit %s for %s: %w", group, tenant, err)
+		return false, fmt.Errorf("bus: commit %s for %s: %w", lease, tenant, err)
 	}
 	return tag.RowsAffected() == 1, nil
 }
 
 // release implements leases.
-func (p *Postgres) release(ctx context.Context, group, tenant, owner string) error {
+func (p *Postgres) release(ctx context.Context, lease, tenant, owner string) error {
 	_, err := p.pool.Exec(ctx, `UPDATE orchestration_consumers SET owner = '', lease_until = '-infinity'
-WHERE "group" = $1 AND tenant = $2 AND owner = $3`, group, tenant, owner)
+WHERE "group" = $1 AND tenant = $2 AND owner = $3`, lease, tenant, owner)
 	if err != nil {
-		return fmt.Errorf("bus: release %s for %s: %w", group, tenant, err)
+		return fmt.Errorf("bus: release %s for %s: %w", lease, tenant, err)
 	}
 	return nil
 }
@@ -696,18 +741,20 @@ func (s *pgStream) read(ctx context.Context, after int64, wake <-chan struct{}, 
 }
 
 // pgQuery narrows the scan as far as SQL can: the tenant, a channel prefix,
-// the run, and the cursor over run sequences. Accepts decides the rest.
+// the run, the cursor over run sequences and the part. Accepts decides the
+// rest.
 var pgQuery = `SELECT tseq, body FROM orchestration_events
 WHERE tseq > $1 AND tenant = $2
 AND (seq = 0 OR seq > $3)
 AND ($4 = '' OR run = $4)
 AND EXISTS (SELECT 1 FROM unnest($5::text[]) AS p(prefix) WHERE starts_with(channel, p.prefix))
+AND ($6::int < 2 OR orchestration_event_part(run, channel, $6::int) = $7::int)
 ORDER BY tseq LIMIT ` + strconv.Itoa(readBatch)
 
 // batch reads one page after the cursor and hands what the subscription
 // accepts to the consumer, advancing the cursor past every row it read.
 func (s *pgStream) batch(ctx context.Context, after *int64) (int, error) {
-	rows, err := s.p.pool.Query(ctx, pgQuery, *after, s.sub.Tenant, int64(s.sub.From), s.sub.Run, s.sub.Channels) //nolint:gosec // bus positions are BIGSERIAL ids, never negative
+	rows, err := s.p.pool.Query(ctx, pgQuery, *after, s.sub.Tenant, int64(s.sub.From), s.sub.Run, s.sub.Channels, s.sub.Partitions, s.sub.Partition) //nolint:gosec // bus positions are BIGSERIAL ids, never negative
 	if err != nil {
 		return 0, fmt.Errorf("bus: read %s: %w", s.sub.Tenant, err)
 	}

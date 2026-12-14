@@ -13,15 +13,19 @@ import (
 // lease per (group, tenant). groupStream is written once on top of it, so
 // every backend runs the same lease protocol.
 type leases interface {
-	// claim takes the lease for owner, or renews it, when it is free,
-	// expired or already owner's, and returns the committed cursor. ok is
-	// false when another member holds it.
-	claim(ctx context.Context, group, tenant, owner string, ttl time.Duration) (cursor uint64, ok bool, err error)
+	// claim takes the lease named lease (leaseName) for owner, or renews
+	// it, when it is free, expired or already owner's, and returns the
+	// committed cursor. ok is false when another member holds it. A lease
+	// on one part of a tenant seen for the first time starts at the lowest
+	// cursor group keeps on the tenant, whole or in parts, so changing how
+	// a group splits a tenant neither skips an event nor reads everything
+	// retained again.
+	claim(ctx context.Context, group, lease, tenant, owner string, ttl time.Duration) (cursor uint64, ok bool, err error)
 	// commit moves the cursor forward to pos when owner holds the lease.
 	// ok is false when it does not.
-	commit(ctx context.Context, group, tenant, owner string, pos uint64) (ok bool, err error)
+	commit(ctx context.Context, lease, tenant, owner string, pos uint64) (ok bool, err error)
 	// release frees the lease when owner holds it.
-	release(ctx context.Context, group, tenant, owner string) error
+	release(ctx context.Context, lease, tenant, owner string) error
 	// read streams the events sub accepts with a position after after, in
 	// position order. Cancelling ctx ends it.
 	read(ctx context.Context, sub Subscription, after uint64) (positioned, error)
@@ -36,10 +40,12 @@ type positioned interface {
 // releaseTimeout bounds the release a Close makes on its way out.
 const releaseTimeout = 5 * time.Second
 
-// groupStream is one member of a consumer group on one tenant.
+// groupStream is one member of a consumer group on one tenant, or on one
+// part of it.
 type groupStream struct {
 	l     leases
 	group string
+	lease string
 	owner string
 	sub   Subscription
 	ttl   time.Duration
@@ -69,6 +75,7 @@ func newGroupStream(ctx context.Context, l leases, group string, sub Subscriptio
 	return &groupStream{
 		l:      l,
 		group:  group,
+		lease:  leaseName(group, sub),
 		owner:  newOwner(),
 		sub:    sub,
 		ttl:    ttl,
@@ -128,7 +135,7 @@ func (g *groupStream) ended(ctx context.Context) error {
 // acquire waits for the lease and opens the reader at the committed cursor.
 func (g *groupStream) acquire(ctx context.Context) error {
 	for {
-		cursor, ok, err := g.l.claim(ctx, g.group, g.sub.Tenant, g.owner, g.ttl)
+		cursor, ok, err := g.l.claim(ctx, g.group, g.lease, g.sub.Tenant, g.owner, g.ttl)
 		if err != nil {
 			if e := g.ended(ctx); e != nil {
 				return e
@@ -193,7 +200,7 @@ func (g *groupStream) renew(term context.Context, done chan struct{}) {
 			return
 		case <-tick.C:
 		}
-		_, ok, err := g.l.claim(term, g.group, g.sub.Tenant, g.owner, g.ttl)
+		_, ok, err := g.l.claim(term, g.group, g.lease, g.sub.Tenant, g.owner, g.ttl)
 		switch {
 		case term.Err() != nil:
 			return
@@ -217,7 +224,7 @@ func (g *groupStream) Commit(ctx context.Context, pos uint64) error {
 	if pos > maxPos {
 		return fmt.Errorf("%w: position %d does not fit in a bigint", ErrInvalid, pos)
 	}
-	ok, err := g.l.commit(ctx, g.group, g.sub.Tenant, g.owner, pos)
+	ok, err := g.l.commit(ctx, g.lease, g.sub.Tenant, g.owner, pos)
 	if err != nil {
 		return err
 	}
@@ -245,7 +252,7 @@ func (g *groupStream) Close() error {
 		if held {
 			ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 			defer cancel()
-			_ = g.l.release(ctx, g.group, g.sub.Tenant, g.owner)
+			_ = g.l.release(ctx, g.lease, g.sub.Tenant, g.owner)
 		}
 	})
 	return nil

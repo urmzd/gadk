@@ -26,6 +26,7 @@ AND EXISTS (SELECT 1 FROM unnest($6::text[]) AS p(prefix)
 AND EXISTS (SELECT 1 FROM unnest($7::text[]) AS p(prefix)
     WHERE type = p.prefix OR starts_with(type, p.prefix || '.'))
 AND NOT (type = ANY($8::text[]))
+AND ($10::int < 2 OR orchestration_event_part(run, channel, $10::int) = $11::int)
 ORDER BY tseq LIMIT $9`
 
 // excludedOptIns keeps broad type prefixes from selecting an opt-in event.
@@ -52,10 +53,10 @@ func (p *Postgres) Lag(ctx context.Context, group string, sub Subscription) (Lag
 	out := Lag{Group: group, Tenant: sub.Tenant}
 	var cursor, top int64
 	err := p.pool.QueryRow(ctx, `SELECT
-	COALESCE((SELECT cursor FROM orchestration_consumers WHERE "group" = $1 AND tenant = $2), 0),
+	COALESCE((SELECT cursor FROM orchestration_consumers WHERE "group" = $3 AND tenant = $2), 0),
 	COALESCE((SELECT top FROM orchestration_event_tenants WHERE tenant = $2), 0),
 	(SELECT count(*) FROM orchestration_dead_events WHERE "group" = $1 AND tenant = $2)`,
-		group, sub.Tenant).Scan(&cursor, &top, &out.Dead)
+		group, sub.Tenant, leaseName(group, sub)).Scan(&cursor, &top, &out.Dead)
 	if err != nil {
 		return Lag{}, fmt.Errorf("bus: lag of %s for %s: %w", group, sub.Tenant, err)
 	}
@@ -63,7 +64,7 @@ func (p *Postgres) Lag(ctx context.Context, group string, sub Subscription) (Lag
 	if sub.matchesNothing() {
 		return out, nil
 	}
-	rows, err := p.pool.Query(ctx, pgLagQuery, cursor, top, sub.Tenant, int64(sub.From), sub.Run, sub.Channels, sub.Types, excludedOptIns(sub.Types), MaxLagScan) //nolint:gosec // checked above
+	rows, err := p.pool.Query(ctx, pgLagQuery, cursor, top, sub.Tenant, int64(sub.From), sub.Run, sub.Channels, sub.Types, excludedOptIns(sub.Types), MaxLagScan, sub.Partitions, sub.Partition) //nolint:gosec // checked above
 	if err != nil {
 		return Lag{}, fmt.Errorf("bus: lag of %s for %s: %w", group, sub.Tenant, err)
 	}

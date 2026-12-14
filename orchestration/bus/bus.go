@@ -88,6 +88,25 @@
 // published at once by different writers have positions in the order they
 // became visible: on Postgres, the order their transactions committed.
 //
+// # Partitions
+//
+// A consumer group reads a tenant's events one at a time, in one member.
+// To spread one tenant over several members, a group can split it into
+// parts (Subscription.Partitions and Subscription.Partition). Each part has
+// a lease and a cursor of its own, so as many members as there are parts
+// read one tenant at once, each its own part. An event's part comes from its
+// run, or from its channel when it has no run (PartitionOf), so a run's
+// events stay in one part and in order. Which member reads which part is
+// the caller's choice: the bus gives a part's lease to whichever member
+// claims it first.
+//
+// A part seen for the first time starts at the lowest cursor the group keeps
+// on the tenant, whole or in parts. So splitting a group, or changing its
+// number of parts, delivers again only what its slowest cursor had not
+// committed, and skips nothing. Do not read a tenant whole and in parts
+// through one group at the same time: both would handle the same events.
+// Dead events stay per group and tenant, since a position names one event.
+//
 // # Handlers, dead events and lag
 //
 // Handle runs a handler on a consumer group: one event at a time, committed
@@ -116,9 +135,12 @@ package bus
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -242,7 +264,46 @@ type Subscription struct {
 	// From resumes after this sequence within each run: run events at or
 	// below it are skipped. It does not apply to other events.
 	From uint64 `json:"from,omitempty"`
+	// Partitions splits the tenant's events into this many parts and
+	// Partition, from 0, picks one. Zero (or one) Partitions means no split:
+	// every event, as before partitions existed. An event's part comes from
+	// its run, or from its channel when it has no run (PartitionOf), so a
+	// run's events stay in one part, in order, and so do a channel's events
+	// that have no run. A consumer group keeps a lease and a cursor for each
+	// part, so different members can hold different parts of one tenant
+	// (see "Partitions" in the package documentation).
+	Partitions int `json:"partitions,omitempty"`
+	Partition  int `json:"partition,omitempty"`
 }
+
+// MaxPartitions is the most parts a subscription may split a tenant into.
+const MaxPartitions = 256
+
+// PartitionOf returns the part, from 0, that e belongs to when its tenant's
+// events are split into parts parts: it is fixed by e's run, or by its
+// channel when it has none. Every backend and every process computes the
+// same part. With parts below 2 it is 0.
+func PartitionOf(e event.Envelope, parts int) int {
+	return partitionOf(e.Run, e.Channel, parts)
+}
+
+// partitionOf is PartitionOf on the key fields. The Postgres bus computes
+// the same in SQL (orchestration_event_part): the first 8 bytes of the
+// SHA-256 of the key, big-endian, without the sign bit, modulo parts.
+func partitionOf(run, channel string, parts int) int {
+	if parts < 2 {
+		return 0
+	}
+	key := run
+	if key == "" {
+		key = channel
+	}
+	sum := sha256.Sum256([]byte(key))
+	return int(binary.BigEndian.Uint64(sum[:8]) & (1<<63 - 1) % uint64(parts)) //nolint:gosec // parts is at most MaxPartitions
+}
+
+// partitioned reports whether s takes one part of its tenant.
+func (s Subscription) partitioned() bool { return s.Partitions > 1 }
 
 // Accepts reports whether this subscription should receive e.
 func (s Subscription) Accepts(e event.Envelope) bool {
@@ -258,7 +319,10 @@ func (s Subscription) Accepts(e event.Envelope) bool {
 	if !slices.ContainsFunc(s.Channels, func(p string) bool { return event.ChannelHasPrefix(e.Channel, p) }) {
 		return false
 	}
-	return slices.ContainsFunc(s.Types, func(p string) bool { return event.Selects(p, e.Type) })
+	if !slices.ContainsFunc(s.Types, func(p string) bool { return event.Selects(p, e.Type) }) {
+		return false
+	}
+	return !s.partitioned() || PartitionOf(e, s.Partitions) == s.Partition
 }
 
 // matchesNothing reports a subscription that can never accept an event.
@@ -430,6 +494,19 @@ func normalize(e *event.Envelope, o options) error {
 	return nil
 }
 
+// leaseName is the name a group's lease and cursor on sub's part are kept
+// under: the group's own name when sub takes the whole tenant, and the
+// group's name with the part when it takes one part.
+func leaseName(group string, sub Subscription) string {
+	if !sub.partitioned() {
+		return group
+	}
+	return group + partSeparator + strconv.Itoa(sub.Partition) + "/" + strconv.Itoa(sub.Partitions)
+}
+
+// partSeparator divides a group's name from its part in a lease name.
+const partSeparator = "#part "
+
 // validateGroup checks a consumer group can be joined: it has a name and a
 // tenant to hold a lease on.
 func validateGroup(group string, sub Subscription) error {
@@ -445,6 +522,12 @@ func validateGroup(group string, sub Subscription) error {
 // validate checks a subscription is well formed. An empty one is well formed
 // and matches nothing.
 func validate(sub Subscription) error {
+	switch {
+	case sub.Partitions < 0 || sub.Partitions > MaxPartitions:
+		return fmt.Errorf("%w: %d partitions, want 0 to %d", ErrInvalid, sub.Partitions, MaxPartitions)
+	case sub.Partition < 0 || sub.Partition >= max(sub.Partitions, 1):
+		return fmt.Errorf("%w: partition %d of %d", ErrInvalid, sub.Partition, sub.Partitions)
+	}
 	for _, p := range sub.Types {
 		if p == "" {
 			return fmt.Errorf("%w: empty type prefix", ErrInvalid)

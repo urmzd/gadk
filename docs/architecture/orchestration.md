@@ -1004,7 +1004,9 @@ Verified against the code, and honest.
   5 minutes, and after 5 tries records it dead (`bus.Groups.Bury`) and moves
   past it. `Groups.Lag` reports what a group has not committed of what it
   accepts, and how old the oldest of it is; `bus.Redeliver` hands a dead
-  event to the handler again.
+  event to the handler again. A group can split a tenant into parts
+  (`Subscription.Partitions`), each with its own lease and cursor, so
+  several members read one tenant at once; a run's events stay in one part.
 - **The SDK owns definitions.** orchestration refuses the definition fields it cannot
   honor (dials, skills, memory, guardrails, compaction, harness tools, MCP allow
   lists) rather than ignoring them. See [orchestration-events.md](orchestration-events.md#7-definitions).

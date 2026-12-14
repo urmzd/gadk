@@ -904,26 +904,30 @@ func (h *pgHub) session(ctx context.Context) {
 
 	listened := map[string]string{} // tenant to channel
 	tenantOf := map[string]string{} // channel to tenant
-	first := true
+	first, stale := true, true
 	for {
-		added, err := h.relisten(ctx, conn, listened, tenantOf)
-		if err != nil {
-			return
-		}
-		h.listening.Store(true)
-		if first {
-			first = false
-			h.wakeAll()
-		} else {
-			for _, t := range added {
-				h.wake(t)
+		if stale {
+			added, err := h.relisten(ctx, conn, listened, tenantOf)
+			if err != nil {
+				return
+			}
+			stale = false
+			h.listening.Store(true)
+			if first {
+				first = false
+				h.wakeAll()
+			} else {
+				for _, t := range added {
+					h.wake(t)
+				}
 			}
 		}
-		n, interrupted, err := h.wait(ctx, conn)
-		switch {
-		case interrupted:
-			continue
-		case err != nil:
+		n, changed, err := h.wait(ctx, conn)
+		stale = stale || changed
+		if err != nil {
+			if changed && ctx.Err() == nil && !conn.IsClosed() {
+				continue
+			}
 			return
 		}
 		if t, ok := tenantOf[n.Channel]; ok {
@@ -981,14 +985,16 @@ func (h *pgHub) relisten(ctx context.Context, conn *pgx.Conn, listened, tenantOf
 	return added, nil
 }
 
-// wait waits for one notification on conn. interrupted reports that the set
-// of tenants read changed first; conn is still usable then.
+// wait waits for one notification on conn. changed reports that the set of
+// tenants read changed meanwhile, which also ends the wait early; conn is
+// still usable then.
 func (h *pgHub) wait(ctx context.Context, conn *pgx.Conn) (*pgconn.Notification, bool, error) {
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := make(chan struct{})
-	var changed atomic.Bool
+	stop, done := make(chan struct{}), make(chan struct{})
+	var changed bool
 	go func() {
+		defer close(done)
 		select {
 		case <-h.changed:
 			if ctx.Err() != nil {
@@ -997,20 +1003,18 @@ func (h *pgHub) wait(ctx context.Context, conn *pgx.Conn) (*pgconn.Notification,
 				signal(h.changed)
 				return
 			}
-			changed.Store(true)
+			changed = true
 			cancel()
 		case <-stop:
 		}
 	}()
 	n, err := conn.WaitForNotification(waitCtx)
 	close(stop)
-	if err != nil && ctx.Err() == nil && changed.Load() && !conn.IsClosed() {
-		return nil, true, nil
-	}
+	<-done
 	if err == nil && n == nil {
-		return nil, false, errors.New("bus: no notification")
+		err = errors.New("bus: no notification")
 	}
-	return n, false, err
+	return n, changed, err
 }
 
 // pgListen holds one LISTEN connection on channel until ctx ends, taking a

@@ -325,11 +325,11 @@ func TestPostgresPublishesOnATableRenamedFromAnOlderName(t *testing.T) {
 	}
 	pool := newPostgresPool(t, url)
 	ctx := t.Context()
-	if _, err := pool.Exec(ctx, `CREATE TABLE fiber_events (
+	if _, err := pool.Exec(ctx, `CREATE TABLE older_events (
 	id bigserial PRIMARY KEY, tenant text NOT NULL, tseq bigint NOT NULL, channel text NOT NULL, type text NOT NULL,
 	run text NOT NULL DEFAULT '', seq bigint NOT NULL DEFAULT 0, event_id text NOT NULL,
 	body text NOT NULL, at timestamptz NOT NULL DEFAULT now());
-ALTER TABLE fiber_events RENAME TO orchestration_events`); err != nil {
+ALTER TABLE older_events RENAME TO orchestration_events`); err != nil {
 		t.Fatal(err)
 	}
 	b := bus.NewPostgres(pool)

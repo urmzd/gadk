@@ -500,3 +500,51 @@ func TestExtractAfterRun(t *testing.T) {
 		t.Fatal("extraction without a run ID succeeded")
 	}
 }
+
+// A memory file of an older release carries the legacy header prefix, and
+// one of the next release the new prefix. Both are read. This release
+// writes the legacy prefix, so an older release reads its files.
+func TestFileStoreReadsLegacyHeader(t *testing.T) {
+	ctx := context.Background()
+	fs, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := legacyMetaPrefix + `{"id":"old.md","kind":"episodic","tags":["build"],"idempotency_key":"k1"}` + metaSuffix + "\nthe build uses make\n"
+	if _, err := fs.Run(ctx, tenant, Command{Command: "create", Path: "/memories/old.md", FileText: legacy}); err != nil {
+		t.Fatal(err)
+	}
+	next := metaPrefix + `{"id":"next.md","kind":"procedural","tags":["deploy"]}` + metaSuffix + "\ndeploy with make release\n"
+	if _, err := fs.Run(ctx, tenant, Command{Command: "create", Path: "/memories/next.md", FileText: next}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := fs.Remember(ctx, Record{Scope: tenant, Kind: KindEpisodic, Content: "tests run with go test", Tags: []string{"test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(fs.scopeDir(tenant), id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(raw), legacyMetaPrefix) {
+		t.Fatalf("Remember wrote %q, want the %q header", raw, legacyMetaPrefix)
+	}
+	records, err := fs.readScope(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]Record{}
+	for _, r := range records {
+		byID[r.ID] = r
+	}
+	old := byID["old.md"]
+	if old.Kind != KindEpisodic || len(old.Tags) != 1 || old.Tags[0] != "build" || old.IdempotencyKey != "k1" || old.Content != "the build uses make\n" {
+		t.Fatalf("legacy record = %+v", old)
+	}
+	if n := byID["next.md"]; n.Kind != KindProcedural || len(n.Tags) != 1 || n.Content != "deploy with make release\n" {
+		t.Fatalf("next release record = %+v", n)
+	}
+	if fresh := byID[id]; fresh.Kind != KindEpisodic || fresh.Content != "tests run with go test" {
+		t.Fatalf("new record = %+v", fresh)
+	}
+}

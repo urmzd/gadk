@@ -35,11 +35,13 @@ const APIVersion = "humagen/v1"
 // it as APIVersion.
 const LegacyAPIVersion = "saige/v1"
 
-// WriteAPIVersion is the apiVersion writers emit. It stays LegacyAPIVersion
-// for one release: a process that reads only saige/v1, during a rolling
-// deploy or after a rollback, must still read what a new process wrote.
-// The release after this one writes APIVersion.
-const WriteAPIVersion = LegacyAPIVersion
+// WriteAPIVersion is the apiVersion writers emit. It was LegacyAPIVersion
+// for the release that added APIVersion (v0.80.0), so a process that read
+// only the legacy version could still read what a new process wrote. Every
+// release since reads APIVersion, so writers emit it. An application that
+// stores definitions and rolls back to an SDK before v0.80.0 cannot read
+// what this release wrote.
+const WriteAPIVersion = APIVersion
 
 // Definition is one agent definition. The frontmatter fields carry json
 // tags, which name them in the file, the JSON Schema and error paths. The

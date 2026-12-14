@@ -48,9 +48,28 @@ func (k Key) Validate() error {
 	}
 	return nil
 }
-func (k Key) ID() string {
+
+// ID is the session's identity, derived from the normalized key. Sessions
+// opened before 2026-12-04 hold LegacyID instead.
+func (k Key) ID() string { return k.id(idDomain) }
+
+// LegacyID is the ID a session of this key was given before the
+// orchestration rename (2026-12-04), when the ID's hash domain was the
+// legacy one. A session opened then keeps it. A store's Open reads a session
+// under LegacyID when there is none under ID, and creates new sessions under
+// ID only. A host that keeps its own session store or keys data by session
+// ID looks up LegacyID the same way.
+func (k Key) LegacyID() string { return k.id(legacyIDDomain) }
+
+// The hash domains of a session ID. Changing the encoding is a new domain.
+const (
+	idDomain       = "orchestration/session/v1"
+	legacyIDDomain = "fiber/session/v1"
+)
+
+func (k Key) id(domain string) string {
 	b, _ := json.Marshal(k.Normalize())
-	sum := sha256.Sum256(append([]byte("orchestration/session/v1\x00"), b...))
+	sum := sha256.Sum256(append([]byte(domain+"\x00"), b...))
 	return "s_" + hex.EncodeToString(sum[:16])
 }
 

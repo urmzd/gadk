@@ -1,5 +1,5 @@
 ---
-apiVersion: "saige/v1"
+apiVersion: "humagen/v1"
 name: "docs-bot"
 version: "7.0.0"
 description: "Answers \"how do I\" questions."

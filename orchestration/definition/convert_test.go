@@ -7,8 +7,10 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	sdef "github.com/urmzd/humagen-sdk/agent/definition"
 	"github.com/urmzd/humagen-sdk/orchestration/definition"
 )
 
@@ -60,6 +62,11 @@ func TestFromAgentSpecGolden(t *testing.T) {
 	}
 	if rec.Name != "docs-bot" || rec.Version != "7.0.0" {
 		t.Errorf("record = %s@%s", rec.Name, rec.Version)
+	}
+	// Written as humagen/v1, which every SDK from v0.80.0 reads, not the
+	// legacy version only the reader keeps.
+	if !strings.HasPrefix(rec.Content, "---\napiVersion: \""+sdef.APIVersion+"\"\n") {
+		t.Errorf("FromAgentSpec wrote %q, want apiVersion %s", strings.SplitN(rec.Content, "\n", 3)[1], sdef.APIVersion)
 	}
 
 	again, err := definition.FromAgentSpec(everyField(), 7)

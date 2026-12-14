@@ -40,6 +40,11 @@ type Options struct {
 	// Isolated runs the boundary checks. Set it for every driver that
 	// claims to isolate.
 	Isolated bool
+	// RefusesConnectors is for a driver that cannot keep a connectors
+	// compartment apart from the workload: the Compartments check then
+	// asserts that Start refuses every spec with Connectors
+	// (isolate.ErrUnsupported) instead of using one.
+	RefusesConnectors bool
 }
 
 // Run runs the suite against d.
@@ -365,6 +370,18 @@ func (s suite) hasPython(t *testing.T, inst isolate.Instance) bool {
 }
 
 func (s suite) compartments(t *testing.T) {
+	if s.o.RefusesConnectors {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		inst, err := s.d.Start(ctx, isolate.Spec{Image: s.o.Image, Connectors: &isolate.ConnectorSpec{}})
+		if !errors.Is(err, isolate.ErrUnsupported) {
+			if inst != nil {
+				_ = inst.Close(ctx)
+			}
+			t.Fatalf("start with connectors: err = %v, want ErrUnsupported", err)
+		}
+		return
+	}
 	inst := s.start(t, isolate.Spec{Connectors: &isolate.ConnectorSpec{}})
 	if !s.hasPython(t, inst) {
 		t.Skip("python3 is not in the image")

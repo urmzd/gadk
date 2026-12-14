@@ -37,11 +37,14 @@ import (
 // Publishing is two steps, so that publishers of one tenant never wait on
 // each other:
 //
-//   - orchestration_event_append writes the event with no position yet: tseq
-//     is -id, which no reader scans (cursors start at zero). The only row it
+//   - orchestration_event_append writes the event with no position yet: a
+//     unique negative tseq (from orchestration_events_unpositioned_seq),
+//     which no reader scans, since cursors start at zero. The only row it
 //     locks is its run's high-water mark, so publishes to one tenant, from
 //     any process and in any caller's transaction, commit in parallel; only
 //     publishes to the same run wait on each other, and a run has one writer.
+//     It names no sequence of the table's own: a table renamed from an older
+//     name keeps its id sequence under that older name.
 //   - orchestration_event_position runs after the append committed, in a short
 //     transaction of its own. Under the tenant's advisory lock it numbers
 //     every committed event of the tenant that has no position yet, in id
@@ -115,6 +118,7 @@ CREATE INDEX IF NOT EXISTS orchestration_events_channel ON orchestration_events 
 CREATE INDEX IF NOT EXISTS orchestration_events_run ON orchestration_events (tenant, run, id);
 CREATE INDEX IF NOT EXISTS orchestration_events_at ON orchestration_events (at);
 CREATE INDEX IF NOT EXISTS orchestration_events_unpositioned ON orchestration_events (tenant, id) WHERE tseq < 0;
+CREATE SEQUENCE IF NOT EXISTS orchestration_events_unpositioned_seq;
 
 CREATE TABLE IF NOT EXISTS orchestration_consumers (
 	"group"     text        NOT NULL,
@@ -154,13 +158,10 @@ BEGIN
 			RETURN NULL;
 		END IF;
 	END IF;
-	v_id := nextval('orchestration_events_id_seq');
-	INSERT INTO orchestration_events (id, tenant, tseq, channel, type, run, seq, event_id, body)
-		VALUES (v_id, p_tenant, -v_id, p_channel, p_type, p_run, GREATEST(p_seq, 0), p_event_id, p_body)
-		ON CONFLICT DO NOTHING;
-	IF NOT FOUND THEN
-		RETURN NULL;
-	END IF;
+	INSERT INTO orchestration_events (tenant, tseq, channel, type, run, seq, event_id, body)
+		VALUES (p_tenant, -nextval('orchestration_events_unpositioned_seq'), p_channel, p_type, p_run, GREATEST(p_seq, 0), p_event_id, p_body)
+		ON CONFLICT DO NOTHING
+		RETURNING id INTO v_id;
 	RETURN v_id;
 END
 $$;

@@ -314,3 +314,33 @@ func TestPostgresMigrateNumbersRowsWrittenBeforePositions(t *testing.T) {
 		t.Fatalf("acme's (position, seq) = %v, want %v", got, want)
 	}
 }
+
+// A deployment that renamed its tables from an older name keeps the id
+// sequence under the older name (ALTER TABLE RENAME does not rename it).
+// Publishing must not depend on the sequence's name.
+func TestPostgresPublishesOnATableRenamedFromAnOlderName(t *testing.T) {
+	url := os.Getenv(postgresEnv)
+	if url == "" {
+		t.Skipf("set %s", postgresEnv)
+	}
+	pool := newPostgresPool(t, url)
+	ctx := t.Context()
+	if _, err := pool.Exec(ctx, `CREATE TABLE fiber_events (
+	id bigserial PRIMARY KEY, tenant text NOT NULL, tseq bigint NOT NULL, channel text NOT NULL, type text NOT NULL,
+	run text NOT NULL DEFAULT '', seq bigint NOT NULL DEFAULT 0, event_id text NOT NULL,
+	body text NOT NULL, at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE fiber_events RENAME TO orchestration_events`); err != nil {
+		t.Fatal(err)
+	}
+	b := bus.NewPostgres(pool)
+	if err := b.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish(ctx, runEvent("run_1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	var tseq int64
+	if err := pool.QueryRow(ctx, `SELECT tseq FROM orchestration_events WHERE run = 'run_1'`).Scan(&tseq); err != nil || tseq != 1 {
+		t.Fatalf("position = %d, %v; want 1", tseq, err)
+	}
+}

@@ -26,7 +26,12 @@ const (
 	batchMaxRequests = 50_000
 	batchMaxBytes    = 200 << 20
 	// batchTagKey is the metadata key that carries BatchSubmitOptions.Tag.
-	batchTagKey = "saige_tag"
+	batchTagKey = "humagen_tag"
+	// legacyBatchTagKey is batchTagKey before the Humagen rename. A batch
+	// an older release submitted carries it, so FindBatch still matches it,
+	// and in this release a batch carries both keys, so an older release
+	// still finds it and does not submit it again (legacyWrites).
+	legacyBatchTagKey = "saige_tag"
 	// metaEndpoint names the handle field that records the batch endpoint.
 	metaEndpoint = "endpoint"
 	// finishContentFilter is the normalized finish reason of a refusal.
@@ -121,6 +126,9 @@ func (a *Adapter) submitBatch(ctx context.Context, reqs []types.BatchRequest, li
 	params := openai.BatchNewParams{InputFileID: file.ID, Endpoint: endpoint, CompletionWindow: openai.BatchNewParamsCompletionWindow24h}
 	if opts.Tag != "" {
 		params.Metadata = shared.Metadata{batchTagKey: opts.Tag}
+		if legacyWrites {
+			params.Metadata[legacyBatchTagKey] = opts.Tag
+		}
 	}
 	b, err := a.client.Batches.New(ctx, params)
 	if err != nil {
@@ -514,6 +522,12 @@ func (r *ResponsesAdapter) Cancel(ctx context.Context, h types.BatchHandle) erro
 	return r.base.Cancel(ctx, h)
 }
 
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), a batch carries
+// its tag under legacyBatchTagKey too, which an older release looks up. The
+// next release sets it to false. Both releases read both names.
+const legacyWrites = true
+
 // FindBatch implements types.BatchFinder by listing batches newest first
 // and matching the tag in their metadata. The list endpoint has no
 // metadata filter, so it pages back to q.Since.
@@ -527,7 +541,7 @@ func (a *Adapter) FindBatch(ctx context.Context, q types.BatchQuery) (types.Batc
 		if unix(b.CreatedAt).Before(q.Since) {
 			break
 		}
-		if b.Metadata[batchTagKey] == q.Tag {
+		if b.Metadata[batchTagKey] == q.Tag || b.Metadata[legacyBatchTagKey] == q.Tag {
 			return types.BatchHandle{Provider: providerName, Model: string(a.model), ID: b.ID,
 				Meta: map[string]string{metaEndpoint: b.Endpoint}}, true, nil
 		}

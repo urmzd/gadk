@@ -8,15 +8,36 @@ import (
 	"os"
 	"time"
 
+	"github.com/urmzd/humagen-sdk/agent/notify"
 	"github.com/urmzd/humagen-sdk/agent/types"
 )
 
 // SignalChannel is the notifier channel an Engine with a Notifier announces
 // state changes on.
-//
-// It keeps the name it had before the Humagen rename, so processes of both
-// versions wake each other during a rolling deploy.
-const SignalChannel = "saige.durable.local"
+const SignalChannel = "humagen.durable.local"
+
+// LegacySignalChannel is the name SignalChannel had before the Humagen
+// rename. Await listens on both and, in this release, an Engine announces
+// on both, so it and a process of an older release wake each other
+// (legacyWrites).
+const LegacySignalChannel = "saige.durable.local"
+
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), an Engine
+// announces on LegacySignalChannel too, where waiters of an older release
+// listen. The next release sets it to false. Both releases read both names.
+const legacyWrites = true
+
+// signalChannels are the channels Await listens on.
+var signalChannels = []string{SignalChannel, LegacySignalChannel}
+
+// announceChannels are the channels an Engine announces on.
+func announceChannels() []string {
+	if legacyWrites {
+		return signalChannels
+	}
+	return signalChannels[:1]
+}
 
 // Signal kinds.
 const (
@@ -60,8 +81,10 @@ func signal(ctx context.Context, n types.Notifier, sig Signal) error {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), signalTimeout)
 	defer cancel()
-	if err := n.Publish(ctx, SignalChannel, raw); err != nil {
-		return fmt.Errorf("%w: %w", ErrSignal, err)
+	for _, c := range announceChannels() {
+		if err := n.Publish(ctx, c, raw); err != nil {
+			return fmt.Errorf("%w: %w", ErrSignal, err)
+		}
 	}
 	return nil
 }
@@ -88,7 +111,7 @@ func (e *Engine) Await(ctx context.Context, id string, ready func(State) bool) (
 	if ready == nil {
 		return State{}, errors.New("await requires a ready function")
 	}
-	ch, cancel, err := e.Notifier.Subscribe(ctx, SignalChannel)
+	ch, cancel, err := notify.SubscribeAll(ctx, e.Notifier, signalChannels...)
 	if err != nil {
 		return State{}, err
 	}

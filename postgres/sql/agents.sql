@@ -1,3 +1,5 @@
+-- The saige_ names are from before the Humagen rename. Existing databases hold
+-- these rows and trigger, so they keep their names.
 CREATE TABLE IF NOT EXISTS saige_agent_definitions (
     name       TEXT NOT NULL,
     version    TEXT NOT NULL,

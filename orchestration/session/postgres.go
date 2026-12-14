@@ -81,13 +81,23 @@ func (p *Postgres) Open(ctx context.Context, tenant string, o Open) (Record, err
 	// new session at once can collide on either. Naming no conflict target
 	// lets both arbitrate: naming one leaves a collision on the other to
 	// fail as a duplicate key. A conflict inserts nothing and changes
-	// nothing, and the session already there is read back.
+	// nothing, and the session already there is read back: under its ID,
+	// or under its LegacyID when it was opened before the ID's domain
+	// changed, which holds the key and so blocks the insert.
 	id := k.ID()
 	r, err := scan(p.pool.QueryRow(ctx, `INSERT INTO orchestration_sessions(tenant,id,parent,agent,label,channel,depth)
  VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING `+columns,
 		tenant, id, k.Parent, k.Agent, k.Label, channel(k, o.Channel), depth))
-	if errors.Is(err, ErrNotFound) {
-		return p.Get(ctx, tenant, id)
+	if !errors.Is(err, ErrNotFound) {
+		return r, err
+	}
+	r, err = p.Get(ctx, tenant, id)
+	if !errors.Is(err, ErrNotFound) {
+		return r, err
+	}
+	r, err = p.Get(ctx, tenant, k.LegacyID())
+	if err == nil && r.Key != k {
+		return Record{}, ErrNotFound
 	}
 	return r, err
 }

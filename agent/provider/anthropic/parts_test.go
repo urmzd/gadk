@@ -248,3 +248,47 @@ func TestSchemaWithOptions(t *testing.T) {
 		})
 	}
 }
+
+// A parked turn serializes empty argument maps away. The next Messages
+// request still needs an object for every tool use preceding the result.
+func TestToolInputAfterApprovalReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"no arguments", map[string]any{}, "{}"},
+		{"absent", nil, "{}"},
+		{"filtered", map[string]any{"page": 2, "optional": nil}, `{"optional":null,"page":2}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, err := types.ToWire(types.AssistantMsg(types.ToolCallPart{ID: "toolu_1", Name: "lookup", Arguments: tc.args}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			replay, err := wire.Message()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, msgs := toParams([]types.Message{
+				types.UserMsg(types.Text("find my pull requests")),
+				replay,
+				types.ToolResults(types.ToolOK("toolu_1", types.Text("done"))),
+			})
+			raw, err := json.Marshal(msgs[1].Content[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var block struct {
+				ID    string
+				Input json.RawMessage
+			}
+			if err := json.Unmarshal(raw, &block); err != nil {
+				t.Fatal(err)
+			}
+			if block.ID != "toolu_1" || string(block.Input) != tc.want {
+				t.Fatalf("replayed %s, want toolu_1 with input %s", raw, tc.want)
+			}
+		})
+	}
+}

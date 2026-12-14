@@ -66,7 +66,7 @@ a, _ := google.New(ctx, google.Config{Model: "gemini-3.1-flash-lite"}, google.Wi
 vb, err := google.NewVertexBatch(a, "gs://my-bucket/humagen-batches")
 ```
 
-Each batch writes `input.jsonl` and its output under `gs://BUCKET/PREFIX/TAG/`. The credentials need object read and write on the bucket, and so does the Vertex AI service agent. Each request carries its custom ID as the label `saige_key`, which batch prediction echoes in the output.
+Each batch writes `input.jsonl` and its output under `gs://BUCKET/PREFIX/TAG/`. The credentials need object read and write on the bucket, and so does the Vertex AI service agent. Each request carries its custom ID as the label `humagen_key`, which batch prediction echoes in the output. In this release it also carries `saige_key`, the label before the Humagen rename, so an older release can collect the batch. Both are read.
 
 ## Durable jobs
 
@@ -85,7 +85,7 @@ The record holds the job ID, the vendor batch ID, a SHA-256 manifest of the requ
 | --- | --- |
 | `batch.MemoryStore` | Tests and jobs that need not survive the process |
 | `batch.FileStore` | One process at a time on one machine; atomic writes |
-| `postgres.BatchStore` | Shared between processes; the table `saige_batch_jobs` is created by `postgres.RunMigrations` |
+| `postgres.BatchStore` | Shared between processes; the table `saige_batch_jobs` is created by `postgres.RunMigrations`. It keeps its name from before the Humagen rename, because existing databases hold its rows. |
 
 **Submit is idempotent by job ID.** The record is saved before the vendor sees anything. Calling `Submit` (or `Run`) again with the same ID and requests resumes the job:
 
@@ -103,7 +103,7 @@ Request IDs are rewritten on the wire as `<job prefix>-<index>`, which fits ever
 
 ### Waiting for completion
 
-`Wait` polls with backoff, from 5 seconds up to 2 minutes by default (`batch.WithPollInterval`). With `batch.WithNotifier`, it also wakes when another process sees the job end: `Sweep` and `Watch` publish the job ID on the `saige.batch` channel. Use `postgres.Notifier` to wake waiters in other processes.
+`Wait` polls with backoff, from 5 seconds up to 2 minutes by default (`batch.WithPollInterval`). With `batch.WithNotifier`, it also wakes when another process sees the job end: `Sweep` and `Watch` publish the job ID on the `humagen.batch` channel (`batch.DefaultChannel`). On that channel a runner also publishes and wakes on `saige.batch` (`batch.LegacyChannel`), the channel of older releases. Use `postgres.Notifier` to wake waiters in other processes.
 
 ### In a durable workflow
 

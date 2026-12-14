@@ -26,10 +26,26 @@ const MaxFileBytes = 256 << 10
 
 // metaPrefix and metaSuffix delimit the header line Remember writes. The
 // header is JSON encoded with HTML escaping, so it cannot contain the suffix.
+// legacyMetaPrefix is the prefix before the Humagen rename. Both are read.
 const (
-	metaPrefix = "<!-- saige-memory "
-	metaSuffix = " -->"
+	metaPrefix       = "<!-- humagen-memory "
+	legacyMetaPrefix = "<!-- saige-memory "
+	metaSuffix       = " -->"
 )
+
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), Remember writes
+// legacyMetaPrefix, the header an older release reads. The next release sets
+// it to false. Both releases read both names.
+const legacyWrites = true
+
+// writeMetaPrefix is the header prefix Remember writes.
+func writeMetaPrefix() string {
+	if legacyWrites {
+		return legacyMetaPrefix
+	}
+	return metaPrefix
+}
 
 // FileStore keeps memories as files, one directory per scope:
 // <root>/<tenant>/<subject>/<namespace>/. Within a scope directory the files
@@ -179,7 +195,7 @@ func encodeRecord(r Record) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []byte(metaPrefix + string(meta) + metaSuffix + "\n" + r.Content), nil
+	return []byte(writeMetaPrefix() + string(meta) + metaSuffix + "\n" + r.Content), nil
 }
 
 // decodeRecord parses a file. A file without a header is a semantic memory
@@ -187,11 +203,16 @@ func encodeRecord(r Record) ([]byte, error) {
 func decodeRecord(id string, data []byte, mod time.Time) Record {
 	r := Record{ID: id, Kind: KindSemantic, Content: string(data), CreatedAt: mod.UTC()}
 	first, rest, _ := strings.Cut(string(data), "\n")
-	if !strings.HasPrefix(first, metaPrefix) || !strings.HasSuffix(first, metaSuffix) {
+	header, ok := strings.CutPrefix(first, metaPrefix)
+	if !ok {
+		header, ok = strings.CutPrefix(first, legacyMetaPrefix)
+	}
+	header, hasSuffix := strings.CutSuffix(header, metaSuffix)
+	if !ok || !hasSuffix {
 		return r
 	}
 	var m fileMeta
-	if err := json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(first, metaPrefix), metaSuffix)), &m); err != nil {
+	if err := json.Unmarshal([]byte(header), &m); err != nil {
 		return r
 	}
 	r.Content = rest

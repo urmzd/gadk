@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	dt "github.com/urmzd/humagen-sdk/durable"
@@ -56,7 +57,24 @@ var (
 )
 
 // DefaultWorkflow is the workflow name Register uses for an empty name.
-const DefaultWorkflow = "saige.agent.run"
+const DefaultWorkflow = "humagen.agent.run"
+
+// LegacyDefaultWorkflow is the name DefaultWorkflow had before the Humagen
+// rename. Register serves DefaultWorkflow under both names, and Start
+// accepts a run recorded under either. This release still records new runs
+// under LegacyDefaultWorkflow, so a worker of an older release, which knows
+// only that name, can run them (legacyWrites).
+const LegacyDefaultWorkflow = "saige.agent.run"
+
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), Start records a
+// run of DefaultWorkflow under LegacyDefaultWorkflow, AwaitBatch records its
+// steps under the legacy names, and a job's end is signaled under both
+// event names, so workers of an older release share every run. The next
+// release sets it to false and everything is written under the new names.
+// Both releases read both names. Change nothing else: every write and read
+// name is derived from it (Engine.renamed).
+const legacyWrites = true
 
 // Factory returns a fresh agent, tree and budget for one execution of a run.
 // It is called on the first execution and again on every replay, so it must
@@ -75,6 +93,9 @@ type Engine struct {
 	q        queue.Queue
 	client   *dt.Client
 	registry *run.Registry
+	// legacyWrites is the package's legacyWrites; a test sets it to false
+	// to run the next release beside this one.
+	legacyWrites bool
 }
 
 // New composes an engine from a durable ledger and queue. Nothing is
@@ -86,7 +107,18 @@ func New(lgr ledger.Ledger, q queue.Queue) *Engine {
 		q:           q,
 		client:      dt.New(lgr, q),
 		registry:    run.NewRegistry(),
+
+		legacyWrites: legacyWrites,
 	}
+}
+
+// renamed returns the name a renamed call records under and its alias, the
+// other name it also reads, from current and legacy, followed by suffix.
+func (e *Engine) renamed(current, legacy, suffix string) (name, alias string) {
+	if e.legacyWrites {
+		return legacy + suffix, current + suffix
+	}
+	return current + suffix, legacy + suffix
 }
 
 // Worker returns a workflow worker over the engine's ledger, queue and
@@ -101,10 +133,14 @@ func (e *Engine) Worker(opts ...worker.Option) *worker.Worker {
 
 // Workflow is a registered agent workflow.
 type Workflow struct {
+	// fn is registered under the name Start records runs under.
 	fn *dt.ActivityFn[runInput, runOutput]
+	// names are every name its runs may be recorded under.
+	names []string
 }
 
-// Name returns the registered workflow name.
+// Name returns the name Start records runs under: the registered name, or
+// for DefaultWorkflow, LegacyDefaultWorkflow in this release.
 func (w *Workflow) Name() string { return w.fn.Name() }
 
 // runInput is the serialized workflow input. Messages is a durablecodec
@@ -123,14 +159,23 @@ type runOutput struct {
 // Register every workflow before starting workers. The name is the
 // compatibility contract for recorded runs: give a workflow whose recorded
 // steps would no longer replay a new name. Registering a name twice panics.
+// DefaultWorkflow is registered under LegacyDefaultWorkflow too, so a run
+// recorded under either name resumes on any worker of this release.
 func (e *Engine) Register(name string, factory Factory) *Workflow {
 	if name == "" {
 		name = DefaultWorkflow
 	}
-	fn := dt.ActivityIn(e.registry, name, func(ctx context.Context, in runInput) (runOutput, error) {
+	body := func(ctx context.Context, in runInput) (runOutput, error) {
 		return e.execute(ctx, factory, in)
-	})
-	return &Workflow{fn: fn}
+	}
+	if name != DefaultWorkflow {
+		return &Workflow{fn: dt.ActivityIn(e.registry, name, body), names: []string{name}}
+	}
+	write, alias := e.renamed(DefaultWorkflow, LegacyDefaultWorkflow, "")
+	return &Workflow{
+		fn:    dt.ActivityIn(e.registry, write, body),
+		names: []string{write, dt.ActivityIn(e.registry, alias, body).Name()},
+	}
 }
 
 // execute is the workflow body. It runs on every attempt, from the top: the
@@ -203,7 +248,7 @@ func (e *Engine) Start(ctx context.Context, w *Workflow, id string, input []type
 	if err != nil {
 		return err
 	}
-	if stored.Name != w.Name() {
+	if !slices.Contains(w.names, stored.Name) {
 		return fmt.Errorf("%w: run %s belongs to workflow %s", ErrConflict, id, stored.Name)
 	}
 	var in runInput

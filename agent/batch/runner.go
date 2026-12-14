@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/urmzd/humagen-sdk/agent/notify"
 	"github.com/urmzd/humagen-sdk/agent/types"
 )
 
@@ -35,7 +36,20 @@ var (
 )
 
 // DefaultChannel is the notifier channel a Runner publishes job endings on.
-const DefaultChannel = "saige.batch"
+const DefaultChannel = "humagen.batch"
+
+// LegacyChannel is the name DefaultChannel had before the Humagen rename.
+// A Runner on DefaultChannel listens on both and, in this release, publishes
+// on both, so it and a process of an older release wake each other
+// (legacyWrites).
+const LegacyChannel = "saige.batch"
+
+// legacyWrites is the one switch between the two releases of the Humagen
+// rename in this package. While it is true (this release), a Runner on
+// DefaultChannel publishes on LegacyChannel too, where processes of an older
+// release listen. The next release sets it to false. Both releases read both
+// names.
+const legacyWrites = true
 
 // Runner manages durable batch jobs on one BatchProvider. It is safe for
 // concurrent use. See the package documentation for the guarantees.
@@ -70,7 +84,8 @@ func WithBudget(b *types.Budget) RunnerOption { return func(r *Runner) { r.budge
 func WithPricing(p types.Pricing) RunnerOption { return func(r *Runner) { r.pricing = &p } }
 
 // WithNotifier publishes job endings on channel (DefaultChannel when empty)
-// and lets Wait wake on them instead of waiting out its poll interval.
+// and lets Wait wake on them instead of waiting out its poll interval. On
+// DefaultChannel, the runner also publishes and wakes on LegacyChannel.
 func WithNotifier(n types.Notifier, channel string) RunnerOption {
 	return func(r *Runner) {
 		r.notifier = n
@@ -379,9 +394,25 @@ func (r *Runner) publish(ctx context.Context, job Job) {
 	if r.notifier == nil {
 		return
 	}
-	if err := r.notifier.Publish(ctx, r.channel, []byte(job.ID)); err != nil {
-		r.logger.Warn("batch: notify", "job", job.ID, "error", err)
+	publish := r.channels()
+	if !legacyWrites {
+		publish = []string{r.channel}
 	}
+	for _, c := range publish {
+		if err := r.notifier.Publish(ctx, c, []byte(job.ID)); err != nil {
+			r.logger.Warn("batch: notify", "job", job.ID, "channel", c, "error", err)
+		}
+	}
+}
+
+// channels are the channels Wait wakes on, and while legacyWrites holds the
+// channels a runner publishes on: the runner's channel, and LegacyChannel
+// too when that is DefaultChannel.
+func (r *Runner) channels() []string {
+	if r.channel == DefaultChannel {
+		return []string{DefaultChannel, LegacyChannel}
+	}
+	return []string{r.channel}
 }
 
 // Wait polls until the job leaves the vendor: ended, failed or collected.
@@ -389,7 +420,7 @@ func (r *Runner) publish(ctx context.Context, job Job) {
 func (r *Runner) Wait(ctx context.Context, id string) (Job, error) {
 	var wake <-chan types.Notification
 	if r.notifier != nil {
-		ch, cancel, err := r.notifier.Subscribe(ctx, r.channel)
+		ch, cancel, err := notify.SubscribeAll(ctx, r.notifier, r.channels()...)
 		if err == nil {
 			defer cancel()
 			wake = ch

@@ -55,10 +55,11 @@ var _ workspace.Workspace = execFiles{}
 // code. A failure of the stream or the API is an error.
 func (f execFiles) run(ctx context.Context, stdin io.Reader, stdout io.Writer, script string, args ...string) (int, error) {
 	i := f.i
-	if err := i.enter(); err != nil {
+	ctx, release, err := i.enter(ctx)
+	if err != nil {
 		return 0, err
 	}
-	defer i.running.Done()
+	defer release()
 
 	ctx, cancel := context.WithTimeout(ctx, filesTimeout)
 	defer cancel()

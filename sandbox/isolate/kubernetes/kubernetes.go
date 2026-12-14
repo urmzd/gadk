@@ -169,8 +169,9 @@ type Config struct {
 	// NetworkPolicy.
 	Namespace string
 	// Owner names this process among the drivers that share Namespace,
-	// such as its pod's name. It must be unique among live processes and
-	// a valid label value.
+	// such as its pod's name. It must be unique among live processes, held
+	// by one Driver, and a valid label value: a Driver deletes the pods of
+	// its owner that it did not start itself.
 	Owner string
 
 	// APIServer is the API server's URL; empty is DefaultAPIServer.
@@ -409,6 +410,7 @@ func (d *Driver) Start(ctx context.Context, spec isolate.Spec) (isolate.Instance
 		return nil, err
 	}
 	inst := &instance{d: d, id: id, pod: want.Metadata.Name}
+	inst.life, inst.end = context.WithCancel(context.Background())
 	inst.files = execFiles{i: inst, container: workloadContainer, dir: isolate.WorkDir}
 	inst.me = execFiles{i: inst, container: workloadContainer, dir: isolate.MeDir}
 	inst.project = execFiles{i: inst, container: projectContainer, dir: isolate.ProjectDir}
@@ -682,6 +684,10 @@ type instance struct {
 	me      workspace.Workspace
 	project workspace.Workspace
 
+	// life ends when Close begins, which ends every call in flight.
+	life context.Context
+	end  context.CancelFunc
+
 	mu      sync.Mutex
 	closed  bool
 	kills   int // the kills of the workload's processes so far, guarded by mu
@@ -695,16 +701,18 @@ func (i *instance) Files() workspace.Workspace   { return i.files }
 func (i *instance) Project() workspace.Workspace { return i.project }
 func (i *instance) Me() workspace.Workspace      { return i.me }
 
-// enter counts a call in, or returns ErrClosed. The caller calls
-// running.Done when it ends.
-func (i *instance) enter() error {
+// enter counts a call in, or returns ErrClosed. The call runs on the
+// returned context, which Close ends, and calls release when it ends.
+func (i *instance) enter(ctx context.Context) (context.Context, func(), error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.closed {
-		return isolate.ErrClosed
+		return nil, nil, isolate.ErrClosed
 	}
 	i.running.Add(1)
-	return nil
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(i.life, cancel)
+	return ctx, func() { stop(); cancel(); i.running.Done() }, nil
 }
 
 func (i *instance) isClosed() bool {
@@ -737,10 +745,11 @@ func (i *instance) Exec(ctx context.Context, c isolate.Command, stdio isolate.St
 	if strings.Contains(c.Argv[0], "=") {
 		return isolate.ExitStatus{}, fmt.Errorf("%w: kubernetes: argv[0] %q contains =", isolate.ErrUnsupported, c.Argv[0])
 	}
-	if err := i.enter(); err != nil {
+	ctx, release, err := i.enter(ctx)
+	if err != nil {
 		return isolate.ExitStatus{}, err
 	}
-	defer i.running.Done()
+	defer release()
 	kills := i.killCount()
 
 	argv, prelude := wrapped(path.Join(isolate.WorkDir, c.Dir), c.Env, c.Argv)
@@ -880,6 +889,7 @@ func (i *instance) Close(ctx context.Context) error {
 		i.mu.Lock()
 		i.closed = true
 		i.mu.Unlock()
+		i.end()
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
 		if err := i.d.api.deletePod(dctx, i.pod); err != nil {

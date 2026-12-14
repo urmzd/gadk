@@ -322,6 +322,33 @@ func TestExecReportsADeadInstance(t *testing.T) {
 	}
 }
 
+// Close ends the calls in flight at once: it does not wait for their
+// commands' timeouts.
+func TestCloseEndsCallsInFlight(t *testing.T) {
+	fc := newFakeCluster(t)
+	d := newTestDriver(t, fc, nil)
+	inst, err := d.Start(context.Background(), isolate.Spec{Image: "host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := inst.Exec(context.Background(), isolate.Command{Argv: []string{"sleep", "30"}, Env: map[string]string{"PATH": os.Getenv("PATH")}}, isolate.Stdio{})
+		done <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	begin := time.Now()
+	if err := inst.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, isolate.ErrClosed) {
+		t.Fatalf("exec in flight = %v, want ErrClosed", err)
+	}
+	if took := time.Since(begin); took > 5*time.Second {
+		t.Fatalf("close took %s", took)
+	}
+}
+
 func TestExecNeedsV5(t *testing.T) {
 	fc := newFakeCluster(t)
 	fc.offerV4Only = true

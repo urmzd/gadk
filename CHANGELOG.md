@@ -1,5 +1,23 @@
 # Changelog
 
+<!-- sr:release 0.81.2 -->
+## 0.81.2 (2026-12-14)
+
+### Bug Fixes
+
+- **anthropic**: preserve tool input objects across approval replay (#280) ([d6188fb](https://github.com/urmzd/humagen-sdk/commit/d6188fbfad5933c9319d977e90a8008b07c63bdb))
+
+### Refactoring
+
+- retire the saige and fiber names, keep readers for stored data (#274) ([40f415d](https://github.com/urmzd/humagen-sdk/commit/40f415d49b350a5d4194bc75543e51c75e224f44))
+
+### Misc
+
+- allow time for Colima setup and conformance on Intel macOS (#281) ([b29441d](https://github.com/urmzd/humagen-sdk/commit/b29441d1b91ffa2afc6779b34bcbf046d8e8cc30))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.81.1...v0.81.2)
+
+
 <!-- sr:release 0.81.1 -->
 ## 0.81.1 (2026-12-13)
 

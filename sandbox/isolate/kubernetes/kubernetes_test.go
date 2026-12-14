@@ -378,12 +378,12 @@ func TestSweepRemovesWhatNoLiveProcessHolds(t *testing.T) {
 	old := 10 * time.Minute
 	fc.addLease("live", time.Now())
 	fc.addLease("gone", time.Now().Add(-time.Hour))
-	fc.addPod("sandbox-ended", "live", "Failed", old)
-	fc.addPod("sandbox-live", "live", "Running", old)
-	fc.addPod("sandbox-gone", "gone", "Running", old)
-	fc.addPod("sandbox-unknown-owner", "never-leased", "Running", old)
-	fc.addPod("sandbox-gone-but-new", "gone", "Running", time.Second)
-	fc.addPod("sandbox-mine-earlier", "server-0", "Running", old)
+	fc.addPod("sandbox-ended", "live", phaseFailed, old)
+	fc.addPod("sandbox-live", "live", phaseRunning, old)
+	fc.addPod("sandbox-gone", "gone", phaseRunning, old)
+	fc.addPod("sandbox-unknown-owner", "never-leased", phaseRunning, old)
+	fc.addPod("sandbox-gone-but-new", "gone", phaseRunning, time.Second)
+	fc.addPod("sandbox-mine-earlier", "server-0", phaseRunning, old)
 
 	removed, err := d.Sweep(context.Background())
 	if err != nil {

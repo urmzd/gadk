@@ -137,6 +137,7 @@ const (
 	shell          = "/bin/sh"
 	mediumMemory   = "Memory"
 	projectVolume  = "project"
+	phaseRunning   = "Running"
 	phaseFailed    = "Failed"
 	phaseSucceeded = "Succeeded"
 	// maxLeaseDuration bounds Config.LeaseDuration.
@@ -410,7 +411,7 @@ func (d *Driver) Start(ctx context.Context, spec isolate.Spec) (isolate.Instance
 		return nil, err
 	}
 	inst := &instance{d: d, id: id, pod: want.Metadata.Name}
-	inst.life, inst.end = context.WithCancel(context.Background())
+	inst.life, inst.end = context.WithCancel(context.Background()) //nolint:gosec // G118: kept on the instance and called by Close
 	inst.files = execFiles{i: inst, container: workloadContainer, dir: isolate.WorkDir}
 	inst.me = execFiles{i: inst, container: workloadContainer, dir: isolate.MeDir}
 	inst.project = execFiles{i: inst, container: projectContainer, dir: isolate.ProjectDir}
@@ -614,7 +615,7 @@ func (d *Driver) waitRunning(ctx context.Context, name string) error {
 					running++
 				}
 			}
-			if st.Phase == "Running" && running == len(p.Spec.Containers) {
+			if st.Phase == phaseRunning && running == len(p.Spec.Containers) {
 				return nil
 			}
 			unschedulable = false

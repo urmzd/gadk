@@ -81,6 +81,7 @@ import (
 	p43 "github.com/urmzd/humagen-sdk/sandbox/isolate"
 	p44 "github.com/urmzd/humagen-sdk/sandbox/isolate/docker"
 	p45 "github.com/urmzd/humagen-sdk/sandbox/isolate/egress"
+	p51 "github.com/urmzd/humagen-sdk/sandbox/isolate/kubernetes"
 	p46 "github.com/urmzd/humagen-sdk/sandbox/ngac"
 	p47 "github.com/urmzd/humagen-sdk/sandbox/runner"
 	p48 "github.com/urmzd/humagen-sdk/sandbox/sandbox"
@@ -393,6 +394,7 @@ func sentinels() []sentinel {
 		{"sandbox/isolate", "ErrTimeout", p43.ErrTimeout},
 		{"sandbox/isolate", "ErrUnsupported", p43.ErrUnsupported},
 		{"sandbox/isolate/docker", "ErrInsecureRuntime", p44.ErrInsecureRuntime},
+		{"sandbox/isolate/kubernetes", "ErrCapacity", p51.ErrCapacity},
 		{"sandbox/isolate/egress", "ErrDenied", p45.ErrDenied},
 		{"sandbox/isolate/egress", "ErrDuplicateGrant", p45.ErrDuplicateGrant},
 		{"sandbox/isolate/egress", "ErrInvalidPolicy", p45.ErrInvalidPolicy},

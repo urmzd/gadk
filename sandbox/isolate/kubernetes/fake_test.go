@@ -231,7 +231,7 @@ func (fc *fakeCluster) status(p *fakePod) {
 	st := &podStatus{Phase: "Pending"}
 	p.obj.Status = st
 	if p.obj.Spec.Containers == nil {
-		st.Phase = "Running"
+		st.Phase = phaseRunning
 		return
 	}
 	if fc.waiting != "" {
@@ -244,7 +244,7 @@ func (fc *fakeCluster) status(p *fakePod) {
 		st.Conditions = []podCondition{{Type: "PodScheduled", Status: "False", Reason: "Unschedulable", Message: "0/3 nodes are available"}}
 		return
 	}
-	st.Phase = "Running"
+	st.Phase = phaseRunning
 	for _, c := range p.obj.Spec.Containers {
 		cs := containerStatus{Name: c.Name, Ready: true, State: containerState{Running: &stateDetail{}}}
 		if c.Name == workloadContainer && p.dead != "" {
@@ -263,7 +263,7 @@ func (fc *fakeCluster) getPod(w http.ResponseWriter, name string) {
 		return
 	}
 	p.gets++
-	if p.obj.Status == nil || (p.obj.Status.Phase != "Failed" && p.obj.Status.Phase != "Succeeded") {
+	if !ended(&p.obj) {
 		fc.status(p)
 	}
 	fc.write(w, p.obj)

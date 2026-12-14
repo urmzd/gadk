@@ -193,9 +193,11 @@ func TestPostgresGroupSpansReplicas(t *testing.T) {
 	}
 }
 
-// A publish waits only on its own tenant: the lock is per tenant, not per
-// schema.
-func TestPostgresPublishLockIsPerTenant(t *testing.T) {
+// Positioning waits only on its own tenant's lock, which an earlier
+// release's publish holds until its transaction ends. While it is held a
+// publish to that tenant is written, and takes its position once the lock
+// is released; a publish to another tenant does not wait at all.
+func TestPostgresPositioningWaitsOnlyOnItsOwnTenant(t *testing.T) {
 	url := os.Getenv(postgresEnv)
 	if url == "" {
 		t.Skipf("set %s", postgresEnv)
@@ -221,10 +223,36 @@ func TestPostgresPublishLockIsPerTenant(t *testing.T) {
 	if err := b.Publish(ctx, other); err != nil {
 		t.Fatalf("a publish to globex waited on acme's lock: %v", err)
 	}
-	blocked, release := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer release()
-	if err := b.Publish(blocked, runEvent("run_1", 1)); err == nil {
-		t.Fatal("a publish to acme did not wait for acme's lock")
+
+	done := make(chan error, 1)
+	go func() { done <- b.Publish(t.Context(), runEvent("run_1", 1)) }()
+	count := func(query string) int {
+		var n int
+		if err := pool.QueryRow(t.Context(), query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for count(`SELECT count(*) FROM orchestration_events WHERE tenant = 'acme' AND tseq < 0`) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("a publish to acme did not write its event while acme's lock was held")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("a publish to acme positioned its event under another holder of acme's lock: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := count(`SELECT count(*) FROM orchestration_events WHERE tenant = 'acme' AND run = 'run_1' AND tseq = 1`); n != 1 {
+		t.Fatal("acme's event did not take position 1 once the lock was released")
 	}
 }
 

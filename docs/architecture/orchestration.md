@@ -947,11 +947,19 @@ governs one agent delegating to another.
 
 Verified against the code, and honest.
 
-- **The Postgres bus serializes publishes per tenant.** orchestration's own
-  `bus.Postgres` takes one advisory lock per tenant per publish, so a
-  tenant's position (`tseq`) is commit order and readers never skip a late
-  commit. Throughput is one short transaction per event for each tenant;
-  different tenants do not wait on each other.
+- **The Postgres bus positions a tenant's events one transaction at a
+  time.** orchestration's own `bus.Postgres` writes an event with no
+  position, so publishes to one tenant, from any process and in any
+  caller's transaction, do not wait on each other. Once an event's
+  transaction committed, a short transaction under the tenant's advisory
+  lock gives every committed event without a position its position
+  (`tseq`), so positions follow commit order and readers never skip a late
+  commit. Those transactions run one at a time per tenant, and each numbers
+  every event waiting, so a busy tenant positions many events per
+  transaction. Each one is followed by a NOTIFY on the tenant's own channel,
+  sent outside any write, and a process listens only to the tenants it
+  reads. Publishes to the same run still wait on each other, and a run has
+  one writer.
   The run queue orchestration builds on Postgres has no `DeltaLog`, so durable's
   per-run delta journal is not written; the bus carries every event.
 - **sandbox's queue is at-most-once** in beta. Durability comes from durable.

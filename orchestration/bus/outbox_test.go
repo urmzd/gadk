@@ -3,6 +3,7 @@ package bus_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -119,10 +120,11 @@ func TestPostgresPublishTxIsIdempotent(t *testing.T) {
 	}
 }
 
-// The tenant's lock is held until the caller's transaction ends, so a
-// publish to the same tenant waits for it and takes the next position: no
-// reader scanning by position steps over a row that commits late.
-func TestPostgresPublishTxHoldsTheTenantLockUntilCommit(t *testing.T) {
+// An open transaction that published holds back no other publish to the
+// tenant. Its event gets the next position once it commits, after the
+// events that committed first, so a reader scanning by position never
+// steps over it.
+func TestPostgresPublishTxPositionsInCommitOrder(t *testing.T) {
 	b, pool, count := newOutboxBus(t)
 	tx, err := pool.Begin(t.Context())
 	if err != nil {
@@ -132,22 +134,66 @@ func TestPostgresPublishTxHoldsTheTenantLockUntilCommit(t *testing.T) {
 	if err := b.PublishTx(t.Context(), tx, runEvent("run_1", 1)); err != nil {
 		t.Fatal(err)
 	}
-	blocked, release := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer release()
-	if err := b.Publish(blocked, runEvent("run_2", 1)); err == nil {
-		t.Fatal("a publish to the same tenant did not wait for the open transaction")
+	quick, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := b.Publish(quick, runEvent("run_2", 1)); err != nil {
+		t.Fatalf("a publish to the same tenant waited for the open transaction: %v", err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- b.Publish(t.Context(), runEvent("run_2", 1)) }()
-	time.Sleep(100 * time.Millisecond)
+	if n := count(`SELECT count(*) FROM orchestration_events WHERE run = 'run_2' AND tseq = 1`); n != 1 {
+		t.Fatal("the event that committed first is not at position 1")
+	}
 	if err := tx.Commit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	waitUntil(t, func() bool {
+		return count(`SELECT count(*) FROM orchestration_events WHERE run = 'run_1' AND tseq = 2`) == 1
+	}, "the event committed second to take position 2")
+}
+
+// Transactions of one tenant that published overlap: none waits for
+// another to end. Before positions were given after commit, each waited
+// for the one before it, so this took one hold per transaction.
+func TestPostgresPublishTxTransactionsOfOneTenantOverlap(t *testing.T) {
+	b, pool, count := newOutboxBus(t)
+	const (
+		txs  = 6
+		hold = 400 * time.Millisecond
+	)
+	started := time.Now()
+	errs := make(chan error, txs)
+	for i := range txs {
+		go func() {
+			errs <- pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+				if err := b.PublishTx(t.Context(), tx, runEvent(fmt.Sprintf("run_%d", i), 1)); err != nil {
+					return err
+				}
+				time.Sleep(hold)
+				return nil
+			})
+		}()
 	}
-	if n := count(`SELECT count(*) FROM orchestration_events WHERE (run, tseq) IN (('run_1', 1), ('run_2', 2))`); n != 2 {
-		t.Fatalf("positions did not follow commit order: %d of 2 rows where expected", n)
+	for range txs {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if took := time.Since(started); took > hold*txs/2 {
+		t.Fatalf("%d transactions holding %v each took %v: they waited on each other", txs, hold, took)
+	}
+	waitUntil(t, func() bool {
+		return count(`SELECT count(*) FROM orchestration_events WHERE tseq BETWEEN 1 AND 6`) == txs
+	}, "every committed event to take one of positions 1 to 6")
+}
+
+// waitUntil fails t unless cond holds within a few seconds.
+func waitUntil(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

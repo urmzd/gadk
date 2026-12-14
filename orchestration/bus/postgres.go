@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/urmzd/humagen-sdk/orchestration/event"
@@ -29,14 +30,35 @@ import (
 //
 // orchestration_events is the retained window, and the outbox consumer groups read.
 // tseq is an event's position among its tenant's events, the cursor every
-// reader scans by. Publishes to one tenant serialize on one advisory lock
-// per tenant (see orchestration_event_publish), so a tenant's position is assigned
-// and committed before its next one is, and a reader scanning "tseq >
-// cursor" can never step over a row that commits late. Publishes to
-// different tenants do not wait on each other. id is the append order across
-// every tenant, kept for retention and the sweep. A run event (seq > 0) is
-// unique by (tenant, run, seq); every other event (seq = 0) by (tenant,
-// event_id).
+// reader scans by. id is the append order across every tenant, kept for
+// retention and the sweep. A run event (seq > 0) is unique by (tenant, run,
+// seq); every other event (seq = 0) by (tenant, event_id).
+//
+// Publishing is two steps, so that publishers of one tenant never wait on
+// each other:
+//
+//   - orchestration_event_append writes the event with no position yet: tseq
+//     is -id, which no reader scans (cursors start at zero). The only row it
+//     locks is its run's high-water mark, so publishes to one tenant, from
+//     any process and in any caller's transaction, commit in parallel; only
+//     publishes to the same run wait on each other, and a run has one writer.
+//   - orchestration_event_position runs after the append committed, in a short
+//     transaction of its own. Under the tenant's advisory lock it numbers
+//     every committed event of the tenant that has no position yet, in id
+//     order, from the tenant's top, and trims the rings those events joined.
+//     Positions commit together and before the lock passes on, so a reader
+//     scanning "tseq > cursor" never steps over a position that commits late.
+//
+// orchestration_event_publish is the one step publish of earlier releases,
+// kept for their processes during a rolling deploy. It numbers its event
+// under the same lock and from the same top, so positions stay ordered when
+// old and new processes publish to one tenant together.
+//
+// Nothing that writes an event sends NOTIFY: a process wakes readers in a
+// transaction of its own once positions committed (see Postgres.wake), and
+// each tenant has its own channel (orchestration_event_channel). Only
+// orchestration_event_publish still notifies inside its transaction, as
+// earlier releases did.
 //
 // orchestration_consumers is each consumer group's cursor and lease, per tenant.
 //
@@ -77,12 +99,13 @@ ALTER TABLE orchestration_events ADD COLUMN IF NOT EXISTS tseq bigint;
 UPDATE orchestration_events e SET tseq = n.base + n.rn
 	FROM (SELECT f.id,
 			row_number() OVER (PARTITION BY f.tenant ORDER BY f.id) AS rn,
-			COALESCE((SELECT max(x.tseq) FROM orchestration_events x WHERE x.tenant = f.tenant), 0) AS base
+			COALESCE((SELECT max(x.tseq) FROM orchestration_events x WHERE x.tenant = f.tenant AND x.tseq > 0), 0) AS base
 		FROM orchestration_events f WHERE f.tseq IS NULL) n
 	WHERE e.id = n.id;
 INSERT INTO orchestration_event_tenants (tenant, top)
-	SELECT tenant, max(tseq) FROM orchestration_events GROUP BY tenant
+	SELECT tenant, max(tseq) FROM orchestration_events WHERE tseq > 0 GROUP BY tenant
 	ON CONFLICT (tenant) DO UPDATE SET top = GREATEST(orchestration_event_tenants.top, EXCLUDED.top);
+UPDATE orchestration_event_tenants SET top = 0 WHERE top < 0;
 ALTER TABLE orchestration_events ALTER COLUMN tseq SET NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS orchestration_events_run_seq ON orchestration_events (tenant, run, seq) WHERE seq > 0;
@@ -91,6 +114,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS orchestration_events_tenant_tseq ON orchestrat
 CREATE INDEX IF NOT EXISTS orchestration_events_channel ON orchestration_events (tenant, channel, id);
 CREATE INDEX IF NOT EXISTS orchestration_events_run ON orchestration_events (tenant, run, id);
 CREATE INDEX IF NOT EXISTS orchestration_events_at ON orchestration_events (at);
+CREATE INDEX IF NOT EXISTS orchestration_events_unpositioned ON orchestration_events (tenant, id) WHERE tseq < 0;
 
 CREATE TABLE IF NOT EXISTS orchestration_consumers (
 	"group"     text        NOT NULL,
@@ -112,6 +136,83 @@ CREATE TABLE IF NOT EXISTS orchestration_dead_events (
 	PRIMARY KEY ("group", tenant, pos)
 );
 
+CREATE OR REPLACE FUNCTION orchestration_event_channel(p_tenant text)
+RETURNS text LANGUAGE sql STABLE AS $$
+	SELECT 'orchestration_events.' || to_hex(hashtextextended(current_schema() || ':' || p_tenant, 0))
+$$;
+
+CREATE OR REPLACE FUNCTION orchestration_event_append(p_tenant text, p_channel text, p_type text, p_run text, p_seq bigint, p_event_id text, p_body text)
+RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+	v_id bigint;
+BEGIN
+	IF p_seq > 0 THEN
+		INSERT INTO orchestration_event_runs AS r (tenant, run, top, updated_at) VALUES (p_tenant, p_run, p_seq, now())
+			ON CONFLICT (tenant, run) DO UPDATE SET top = EXCLUDED.top, updated_at = EXCLUDED.updated_at
+			WHERE r.top < EXCLUDED.top;
+		IF NOT FOUND THEN
+			RETURN NULL;
+		END IF;
+	END IF;
+	v_id := nextval('orchestration_events_id_seq');
+	INSERT INTO orchestration_events (id, tenant, tseq, channel, type, run, seq, event_id, body)
+		VALUES (v_id, p_tenant, -v_id, p_channel, p_type, p_run, GREATEST(p_seq, 0), p_event_id, p_body)
+		ON CONFLICT DO NOTHING;
+	IF NOT FOUND THEN
+		RETURN NULL;
+	END IF;
+	RETURN v_id;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION orchestration_event_position(p_tenant text, p_wait boolean, p_limit int, p_retention int)
+RETURNS int LANGUAGE plpgsql AS $$
+DECLARE
+	v_key bigint := hashtextextended('orchestration_events:' || current_schema() || ':' || p_tenant, 0);
+	v_ids bigint[];
+	v_top bigint;
+	v_n   int;
+	v_run text;
+	v_ch  text;
+BEGIN
+	IF NOT EXISTS (SELECT 1 FROM orchestration_events WHERE tenant = p_tenant AND tseq < 0) THEN
+		RETURN 0;
+	END IF;
+	IF p_wait THEN
+		PERFORM pg_advisory_xact_lock(v_key);
+	ELSIF NOT pg_try_advisory_xact_lock(v_key) THEN
+		RETURN 0;
+	END IF;
+	SELECT array_agg(s.id ORDER BY s.id) INTO v_ids FROM (
+		SELECT id FROM orchestration_events WHERE tenant = p_tenant AND tseq < 0
+		ORDER BY id LIMIT p_limit FOR UPDATE) s;
+	IF v_ids IS NULL THEN
+		RETURN 0;
+	END IF;
+	v_n := cardinality(v_ids);
+	INSERT INTO orchestration_event_tenants AS t (tenant, top) VALUES (p_tenant, v_n)
+		ON CONFLICT (tenant) DO UPDATE SET top = GREATEST(t.top, 0) + v_n
+		RETURNING top INTO v_top;
+	UPDATE orchestration_events e SET tseq = v_top - v_n + u.n
+		FROM unnest(v_ids) WITH ORDINALITY AS u(id, n) WHERE e.id = u.id;
+	FOR v_run IN SELECT DISTINCT x.run FROM orchestration_events x WHERE x.id = ANY(v_ids) AND x.seq > 0 LOOP
+		DELETE FROM orchestration_events e
+			WHERE e.tenant = p_tenant AND e.run = v_run AND e.seq > 0
+			AND e.seq < (SELECT x.seq FROM orchestration_events x
+				WHERE x.tenant = p_tenant AND x.run = v_run AND x.seq > 0
+				ORDER BY x.seq DESC OFFSET p_retention - 1 LIMIT 1);
+	END LOOP;
+	FOR v_ch IN SELECT DISTINCT x.channel FROM orchestration_events x WHERE x.id = ANY(v_ids) AND x.seq = 0 LOOP
+		DELETE FROM orchestration_events e
+			WHERE e.tenant = p_tenant AND e.channel = v_ch AND e.seq = 0
+			AND e.id < (SELECT x.id FROM orchestration_events x
+				WHERE x.tenant = p_tenant AND x.channel = v_ch AND x.seq = 0
+				ORDER BY x.id DESC OFFSET p_retention - 1 LIMIT 1);
+	END LOOP;
+	RETURN v_n;
+END
+$$;
+
 CREATE OR REPLACE FUNCTION orchestration_event_publish(p_tenant text, p_channel text, p_type text, p_run text, p_seq bigint, p_event_id text, p_body text, p_retention int)
 RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
@@ -127,14 +228,18 @@ BEGIN
 	ELSIF EXISTS (SELECT 1 FROM orchestration_events x WHERE x.tenant = p_tenant AND x.event_id = p_event_id AND x.seq = 0) THEN
 		RETURN false;
 	END IF;
-	INSERT INTO orchestration_event_tenants (tenant, top) VALUES (p_tenant, 1)
-		ON CONFLICT (tenant) DO UPDATE SET top = orchestration_event_tenants.top + 1
+	INSERT INTO orchestration_event_tenants AS t (tenant, top) VALUES (p_tenant, 1)
+		ON CONFLICT (tenant) DO UPDATE SET top = GREATEST(t.top, 0) + 1
 		RETURNING top INTO v_tseq;
 	INSERT INTO orchestration_events (tenant, tseq, channel, type, run, seq, event_id, body)
-		VALUES (p_tenant, v_tseq, p_channel, p_type, p_run, GREATEST(p_seq, 0), p_event_id, p_body);
+		VALUES (p_tenant, v_tseq, p_channel, p_type, p_run, GREATEST(p_seq, 0), p_event_id, p_body)
+		ON CONFLICT DO NOTHING;
+	IF NOT FOUND THEN
+		RETURN false;
+	END IF;
 	IF p_seq > 0 THEN
-		INSERT INTO orchestration_event_runs (tenant, run, top, updated_at) VALUES (p_tenant, p_run, p_seq, now())
-			ON CONFLICT (tenant, run) DO UPDATE SET top = EXCLUDED.top, updated_at = EXCLUDED.updated_at;
+		INSERT INTO orchestration_event_runs AS r (tenant, run, top, updated_at) VALUES (p_tenant, p_run, p_seq, now())
+			ON CONFLICT (tenant, run) DO UPDATE SET top = GREATEST(r.top, EXCLUDED.top), updated_at = EXCLUDED.updated_at;
 		DELETE FROM orchestration_events e
 			WHERE e.tenant = p_tenant AND e.run = p_run AND e.seq > 0
 			AND e.seq < (SELECT x.seq FROM orchestration_events x
@@ -148,6 +253,7 @@ BEGIN
 				ORDER BY x.id DESC OFFSET p_retention - 1 LIMIT 1);
 	END IF;
 	PERFORM pg_notify('orchestration_events', p_tenant);
+	PERFORM pg_notify(orchestration_event_channel(p_tenant), '');
 	RETURN true;
 END
 $$;
@@ -157,23 +263,37 @@ $$;
 // takes, so two processes starting together do not race on the catalog.
 const pgMigrateLock = 0x6d616e64
 
-// pgChannel is the LISTEN/NOTIFY channel publishes wake readers on.
-const pgChannel = "orchestration_events"
+// pgLegacyChannel is the one LISTEN/NOTIFY channel earlier releases woke
+// every reader on, with the tenant as the payload. Wake still notifies it,
+// so a process of an earlier release reading during a rolling deploy hears
+// what this one publishes. This release listens only on each tenant's own
+// channel (orchestration_event_channel).
+const pgLegacyChannel = "orchestration_events"
 
 // listeningPollFactor stretches a reader's safety poll while the LISTEN
 // connection is healthy.
 const listeningPollFactor = 20
 
-// Postgres is a bus on two tables in the database a deployment already has.
+// positionBatch bounds how many events one positioning transaction numbers.
+const positionBatch = 1000
+
+// Postgres is a bus on tables in the database a deployment already has.
 //
-// Sequencing, positions, idempotent replay, dedupe and retention happen
-// inside one publish function, under one advisory lock per tenant, so a
-// tenant's publishes are serialized and different tenants' are not.
+// A publish writes its event with no position, locking nothing another
+// run's publisher locks, so publishes to one tenant commit in parallel. Once it committed, the tenant's committed events that have no
+// position yet get theirs in one short transaction under the tenant's
+// advisory lock (see pgSchema). Positions therefore follow commit order,
+// every lower position is visible before a higher one is, and a reader
+// never skips an event: the guarantee consumer group cursors rely on.
+// Idempotent replay and dedupe happen in the write; retention is trimmed
+// as positions are given.
 //
 // Readers are one goroutine per subscription. Each scans orchestration_events by
 // position (tseq), narrowed in SQL to its tenant, channels and run, then
-// waits for a NOTIFY whose payload is its tenant (one LISTEN connection per
-// bus, held while anything is subscribed) or the poll interval.
+// waits for a NOTIFY on its tenant's own channel (one LISTEN connection per
+// bus, held while anything is subscribed, listening to the tenants read in
+// this process only) or the poll interval. A NOTIFY is sent once per
+// positioning transaction, after it committed, never from inside a write.
 //
 // Consumer groups keep their cursors and leases in orchestration_consumers. A lease
 // is timed by the database's clock, so replicas whose clocks drift agree on
@@ -192,6 +312,7 @@ type Postgres struct {
 	ttl       time.Duration
 	opts      options
 	hub       *pgHub
+	commits   *pgCommits
 
 	mu    sync.Mutex
 	swept time.Time
@@ -208,21 +329,24 @@ var (
 // touch the database.
 func NewPostgres(pool *pgxpool.Pool, opts ...Option) *Postgres {
 	o := newOptions(opts)
-	return &Postgres{
+	p := &Postgres{
 		pool:      pool,
 		retention: o.retention,
 		backlog:   o.backlog,
 		poll:      o.poll,
 		ttl:       o.indexTTL,
 		opts:      o,
-		hub:       &pgHub{pool: pool, retry: o.poll},
 		swept:     time.Now(),
 	}
+	p.hub = &pgHub{pool: pool, retry: o.poll, positionLeft: p.positionLeft}
+	p.commits = &pgCommits{p: p, most: o.poll}
+	return p
 }
 
-// Migrate creates the tables and the publish function, and numbers the rows
-// of a table created before positions existed. It is idempotent and safe to
-// run from every replica at startup.
+// Migrate creates the tables and the publish functions, and numbers the
+// rows of a table created before positions existed. It is idempotent and
+// safe to run from every replica at startup, while processes of the
+// previous release still publish and read.
 func (p *Postgres) Migrate(ctx context.Context) error {
 	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(pgMigrateLock)); err != nil {
@@ -237,9 +361,15 @@ func (p *Postgres) Migrate(ctx context.Context) error {
 	return nil
 }
 
-// Publish implements Bus.
+// Publish implements Bus. It returns once e has its position, so a reader
+// that starts after it returns finds e.
 func (p *Postgres) Publish(ctx context.Context, e event.Envelope) error {
-	if err := p.publish(ctx, p.pool, e); err != nil {
+	if _, err := p.append(ctx, p.pool, e, false); err != nil {
+		return err
+	}
+	// Position even when the write was a no-op: a retry of a publish whose
+	// positioning failed still finds its event there.
+	if err := p.position(ctx, e.Tenant, true); err != nil {
 		return err
 	}
 	p.sweep(ctx)
@@ -248,12 +378,16 @@ func (p *Postgres) Publish(ctx context.Context, e event.Envelope) error {
 
 // PublishTx implements TxPublisher: it writes e in tx, the caller's
 // transaction, so the state change tx makes and the event announcing it
-// commit together or not at all. Readers see the event once tx commits;
-// a rollback leaves no event and hands out no position.
+// commit together or not at all. A rollback leaves no event and hands out
+// no position.
 //
-// The tenant's publish lock is taken in tx and held until tx ends, which is
-// what keeps positions committing in order: every other publish to the same
-// tenant, from any process, waits for tx. Keep tx short.
+// It takes no lock another publisher of the tenant waits on: other
+// publishes to the tenant, from any process and in any transaction, go on
+// while tx is open. e gets its position after tx commits, in commit order:
+// this bus watches for the commit and positions e within milliseconds of
+// it. If this process stops first, any process reading the tenant
+// positions e within 20 poll intervals (5 seconds by default). Readers see
+// e then.
 //
 // tx must be on the database and schema this bus was migrated in. The
 // retention sweep is left to the next Publish.
@@ -261,7 +395,14 @@ func (p *Postgres) PublishTx(ctx context.Context, tx pgx.Tx, e event.Envelope) e
 	if tx == nil {
 		return fmt.Errorf("%w: no transaction to publish %q in", ErrInvalid, e.ID)
 	}
-	return p.publish(ctx, tx, e)
+	xact, err := p.append(ctx, tx, e, true)
+	if err != nil {
+		return err
+	}
+	if xact != 0 {
+		p.commits.watch(e.Tenant, xact)
+	}
+	return nil
 }
 
 // querier is what a publish runs on: the pool, or a caller's transaction.
@@ -269,23 +410,90 @@ type querier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// publish validates e and runs the publish function on q.
-func (p *Postgres) publish(ctx context.Context, q querier, e event.Envelope) error {
+// append validates e and writes it on q with no position. With xact set it
+// returns the id of the transaction that wrote it, zero when the write was
+// a no-op (an event the bus has already seen).
+func (p *Postgres) append(ctx context.Context, q querier, e event.Envelope, xact bool) (int64, error) {
 	if err := normalize(&e, p.opts); err != nil {
-		return err
+		return 0, err
 	}
 	if e.Seq > maxPos {
-		return fmt.Errorf("%w: sequence %d does not fit in a bigint", ErrInvalid, e.Seq)
+		return 0, fmt.Errorf("%w: sequence %d does not fit in a bigint", ErrInvalid, e.Seq)
 	}
 	body, err := json.Marshal(e)
 	if err != nil {
-		return fmt.Errorf("bus: encode %s %q: %w", e.Type, e.ID, err)
+		return 0, fmt.Errorf("bus: encode %s %q: %w", e.Type, e.ID, err)
 	}
-	var stored bool
-	err = q.QueryRow(ctx, `SELECT orchestration_event_publish($1, $2, $3, $4, $5, $6, $7, $8)`,
-		e.Tenant, e.Channel, e.Type, e.Run, int64(e.Seq), e.ID, string(body), p.retention).Scan(&stored)
+	var (
+		id  *int64
+		txn int64
+	)
+	args := []any{e.Tenant, e.Channel, e.Type, e.Run, int64(e.Seq), e.ID, string(body)}
+	if xact {
+		err = q.QueryRow(ctx, `SELECT a.id, CASE WHEN a.id IS NULL THEN 0 ELSE pg_current_xact_id()::text::bigint END
+FROM orchestration_event_append($1, $2, $3, $4, $5, $6, $7) AS a(id)`, args...).Scan(&id, &txn)
+	} else {
+		err = q.QueryRow(ctx, `SELECT orchestration_event_append($1, $2, $3, $4, $5, $6, $7)`, args...).Scan(&id)
+	}
 	if err != nil {
-		return fmt.Errorf("bus: publish %s %q on %s: %w", e.Type, e.ID, e.Channel, err)
+		return 0, fmt.Errorf("bus: publish %s %q on %s: %w", e.Type, e.ID, e.Channel, err)
+	}
+	return txn, nil
+}
+
+// position gives tenant's committed events that have no position theirs,
+// in batches, then wakes the tenant's readers in every process if it
+// numbered any. With wait it waits for another process positioning the
+// tenant, and then positions what that one left; without, it leaves the
+// tenant to that process.
+func (p *Postgres) position(ctx context.Context, tenant string, wait bool) error {
+	total := 0
+	for {
+		var n int
+		err := p.pool.QueryRow(ctx, `SELECT orchestration_event_position($1, $2, $3, $4)`,
+			tenant, wait, positionBatch, p.retention).Scan(&n)
+		if err != nil {
+			return fmt.Errorf("bus: position %s: %w", tenant, err)
+		}
+		total += n
+		if n < positionBatch {
+			break
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	return p.wake(ctx, []string{tenant})
+}
+
+// positionLeft positions what publishers that stopped between their write
+// and its positioning left behind, for the tenants this process reads. It
+// waits on no other process, and a failure is left to the next round.
+func (p *Postgres) positionLeft(ctx context.Context, tenants []string) {
+	rows, err := p.pool.Query(ctx, `SELECT t FROM unnest($1::text[]) AS t
+WHERE orchestration_event_position(t, false, $2, $3) > 0`, tenants, positionBatch, p.retention)
+	if err != nil {
+		return
+	}
+	numbered, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(numbered) == 0 {
+		return
+	}
+	_ = p.wake(ctx, numbered)
+}
+
+// wake tells the readers of tenants, in every process, that new positions
+// committed: one NOTIFY on each tenant's own channel, and one on the legacy
+// channel for processes of an earlier release. It runs in a transaction of
+// its own that writes nothing. Postgres serializes the commits of every
+// transaction that notifies, across the whole server; a transaction that
+// writes nothing commits without waiting for its WAL to reach disk, so
+// this holds that lock for far less time than a NOTIFY inside a write did.
+func (p *Postgres) wake(ctx context.Context, tenants []string) error {
+	_, err := p.pool.Exec(ctx, `SELECT pg_notify(orchestration_event_channel(t), ''), pg_notify('`+pgLegacyChannel+`', t)
+FROM unnest($1::text[]) AS t`, tenants)
+	if err != nil {
+		return fmt.Errorf("bus: wake readers of %v: %w", tenants, err)
 	}
 	return nil
 }
@@ -543,12 +751,20 @@ func (s *pgStream) batch(ctx context.Context, after *int64) (int, error) {
 }
 
 // pgHub multiplexes one LISTEN connection across every live reader of a bus.
-// It listens only while something is subscribed. A notification's payload is
-// the tenant that was published to, so it wakes only that tenant's readers.
-// Every (re)connect wakes every reader.
+// It listens only while something is subscribed, and only on the channels
+// of the tenants its readers read (orchestration_event_channel), so a
+// process is not woken for a tenant it does not read. Every (re)connect
+// wakes every reader, and a tenant's readers are woken once its channel is
+// listened to, so nothing published while it was not is waited for.
+//
+// While it listens it also positions, every few poll intervals, what
+// publishers that stopped between their write and its positioning left in
+// the tenants it reads (positionLeft).
 type pgHub struct {
 	pool  *pgxpool.Pool
 	retry time.Duration
+	// positionLeft positions what stopped publishers left in tenants.
+	positionLeft func(ctx context.Context, tenants []string)
 
 	listening atomic.Bool
 
@@ -556,6 +772,9 @@ type pgHub struct {
 	subs   map[string]map[chan struct{}]struct{}
 	count  int
 	cancel context.CancelFunc
+	// changed interrupts the wait for a notification when the set of
+	// tenants read changes, so the connection listens to the new set.
+	changed chan struct{}
 }
 
 // subscribe registers a reader of tenant and returns its wake channel and the
@@ -566,12 +785,16 @@ func (h *pgHub) subscribe(tenant string) (<-chan struct{}, func()) {
 	if h.subs == nil {
 		h.subs = map[string]map[chan struct{}]struct{}{}
 	}
+	if h.changed == nil {
+		h.changed = make(chan struct{}, 1)
+	}
 	if h.subs[tenant] == nil {
 		h.subs[tenant] = map[chan struct{}]struct{}{}
+		signal(h.changed)
 	}
 	h.subs[tenant][ch] = struct{}{}
 	h.count++
-	if h.count == 1 {
+	if h.count == 1 && h.pool != nil {
 		ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // G118: kept on the hub and called when the last subscriber leaves
 		h.cancel = cancel
 		go h.listen(ctx)
@@ -586,6 +809,7 @@ func (h *pgHub) subscribe(tenant string) (<-chan struct{}, func()) {
 			delete(h.subs[tenant], ch)
 			if len(h.subs[tenant]) == 0 {
 				delete(h.subs, tenant)
+				signal(h.changed)
 			}
 			h.count--
 			if h.count == 0 && h.cancel != nil {
@@ -596,13 +820,19 @@ func (h *pgHub) subscribe(tenant string) (<-chan struct{}, func()) {
 	}
 }
 
-// wake signals the readers of the tenant a publish concerns. An empty
-// payload wakes everyone.
-func (h *pgHub) wake(tenant string) {
-	if strings.TrimSpace(tenant) == "" {
-		h.wakeAll()
-		return
+// tenants returns the tenants read now.
+func (h *pgHub) tenants() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, 0, len(h.subs))
+	for t := range h.subs {
+		out = append(out, t)
 	}
+	return out
+}
+
+// wake signals the readers of tenant.
+func (h *pgHub) wake(tenant string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for ch := range h.subs[tenant] {
@@ -627,11 +857,153 @@ func signal(ch chan struct{}) {
 	}
 }
 
+// listen holds a LISTEN connection until ctx ends, taking a new one retry
+// after it fails, and positions what stopped publishers left meanwhile.
 func (h *pgHub) listen(ctx context.Context) {
-	pgListen(ctx, h.pool, h.retry, pgChannel, &h.listening, func(context.Context, *pgx.Conn) error {
-		h.wakeAll()
-		return nil
-	}, h.wake)
+	go h.positionLoop(ctx)
+	for ctx.Err() == nil {
+		h.session(ctx)
+		h.listening.Store(false)
+		t := time.NewTimer(h.retry)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// positionLoop runs positionLeft for the tenants read, every
+// listeningPollFactor poll intervals, until ctx ends.
+func (h *pgHub) positionLoop(ctx context.Context) {
+	tick := time.NewTicker(h.retry * listeningPollFactor)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if tenants := h.tenants(); len(tenants) > 0 && h.positionLeft != nil {
+			h.positionLeft(ctx, tenants)
+		}
+	}
+}
+
+// session holds one LISTEN connection until it fails or ctx ends, keeping
+// it listening to the channels of the tenants read.
+func (h *pgHub) session(ctx context.Context) {
+	pc, err := h.pool.Acquire(ctx)
+	if err != nil {
+		return
+	}
+	conn := pc.Hijack()
+	defer func() { _ = conn.Close(context.Background()) }()
+
+	listened := map[string]string{} // tenant to channel
+	tenantOf := map[string]string{} // channel to tenant
+	first := true
+	for {
+		added, err := h.relisten(ctx, conn, listened, tenantOf)
+		if err != nil {
+			return
+		}
+		h.listening.Store(true)
+		if first {
+			first = false
+			h.wakeAll()
+		} else {
+			for _, t := range added {
+				h.wake(t)
+			}
+		}
+		n, interrupted, err := h.wait(ctx, conn)
+		switch {
+		case interrupted:
+			continue
+		case err != nil:
+			return
+		}
+		if t, ok := tenantOf[n.Channel]; ok {
+			h.wake(t)
+		}
+	}
+}
+
+// relisten makes conn listen to the channels of the tenants read now and to
+// no others, and returns the tenants it started listening to.
+func (h *pgHub) relisten(ctx context.Context, conn *pgx.Conn, listened, tenantOf map[string]string) ([]string, error) {
+	want := map[string]bool{}
+	var added []string
+	for _, t := range h.tenants() {
+		want[t] = true
+		if _, ok := listened[t]; !ok {
+			added = append(added, t)
+		}
+	}
+	var sql strings.Builder
+	for t, ch := range listened {
+		if !want[t] {
+			sql.WriteString("UNLISTEN " + pgx.Identifier{ch}.Sanitize() + ";")
+			delete(listened, t)
+			delete(tenantOf, ch)
+		}
+	}
+	if len(added) > 0 {
+		rows, err := conn.Query(ctx, `SELECT t, orchestration_event_channel(t) FROM unnest($1::text[]) AS t`, added)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var t, ch string
+			if err := rows.Scan(&t, &ch); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			listened[t], tenantOf[ch] = ch, t
+			sql.WriteString("LISTEN " + pgx.Identifier{ch}.Sanitize() + ";")
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if sql.Len() == 0 {
+		return added, nil
+	}
+	// The simple protocol runs them in one round trip and caches no
+	// statement per channel.
+	if _, err := conn.PgConn().Exec(ctx, sql.String()).ReadAll(); err != nil {
+		return nil, err
+	}
+	return added, nil
+}
+
+// wait waits for one notification on conn. interrupted reports that the set
+// of tenants read changed first; conn is still usable then.
+func (h *pgHub) wait(ctx context.Context, conn *pgx.Conn) (*pgconn.Notification, bool, error) {
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := make(chan struct{})
+	var changed atomic.Bool
+	go func() {
+		select {
+		case <-h.changed:
+			changed.Store(true)
+			cancel()
+		case <-stop:
+		}
+	}()
+	n, err := conn.WaitForNotification(waitCtx)
+	close(stop)
+	if err != nil && ctx.Err() == nil && changed.Load() && !conn.IsClosed() {
+		return nil, true, nil
+	}
+	if err == nil && n == nil {
+		return nil, false, errors.New("bus: no notification")
+	}
+	return n, false, err
 }
 
 // pgListen holds one LISTEN connection on channel until ctx ends, taking a

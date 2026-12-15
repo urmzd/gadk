@@ -18,6 +18,7 @@ import (
 	"github.com/urmzd/humagen-sdk/sandbox/isolate"
 	"github.com/urmzd/humagen-sdk/sandbox/isolate/docker"
 	"github.com/urmzd/humagen-sdk/sandbox/isolate/egress"
+	"github.com/urmzd/humagen-sdk/sandbox/isolate/kubernetes"
 	"github.com/urmzd/humagen-sdk/sandbox/ngac"
 	"github.com/urmzd/humagen-sdk/sandbox/runner"
 	"github.com/urmzd/humagen-sdk/sandbox/sandbox"
@@ -41,6 +42,8 @@ func init() {
 		"sandbox.isolate.unsupported":     isolate.ErrUnsupported,
 
 		"sandbox.isolate.docker.insecure_runtime": docker.ErrInsecureRuntime,
+
+		"sandbox.isolate.kubernetes.capacity": kubernetes.ErrCapacity,
 
 		"sandbox.egress.denied":             egress.ErrDenied,
 		"sandbox.egress.duplicate_grant":    egress.ErrDuplicateGrant,

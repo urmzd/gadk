@@ -953,7 +953,7 @@ Verified against the code, and honest.
   caller's transaction, do not wait on each other. Once an event's
   transaction committed, a short transaction under the tenant's advisory
   lock gives every committed event without a position its position
-  (`tseq`), so positions follow commit order and readers never skip a late
+  (`tseq`), in event ID order within each batch. Readers never skip a late
   commit. Those transactions run one at a time per tenant, and each numbers
   every event waiting, so a busy tenant positions many events per
   transaction. Each one is followed by a NOTIFY on the tenant's own channel,

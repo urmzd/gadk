@@ -289,8 +289,8 @@ const positionBatch = 1000
 // A publish writes its event with no position, locking nothing another
 // run's publisher locks, so publishes to one tenant commit in parallel. Once it committed, the tenant's committed events that have no
 // position yet get theirs in one short transaction under the tenant's
-// advisory lock (see pgSchema). Positions therefore follow commit order,
-// every lower position is visible before a higher one is, and a reader
+// advisory lock (see pgSchema). The batch orders committed events by ID.
+// Lower positions are visible by the time a higher one is, so a reader
 // never skips an event: the guarantee consumer group cursors rely on.
 // Idempotent replay and dedupe happen in the write; retention is trimmed
 // as positions are given.
@@ -393,7 +393,7 @@ func (p *Postgres) Publish(ctx context.Context, e event.Envelope) error {
 //
 // It takes no lock another publisher of the tenant waits on: other
 // publishes to the tenant, from any process and in any transaction, go on
-// while tx is open. e gets its position after tx commits, in commit order:
+// while tx is open. e gets its position after tx commits:
 // this bus watches for the commit and positions e within milliseconds of
 // it. If this process stops first, any process reading the tenant
 // positions e within 20 poll intervals (5 seconds by default). Readers see

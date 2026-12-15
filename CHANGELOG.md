@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 0.83.0 -->
+## 0.83.0 (2026-12-15)
+
+### Features
+
+- **bus**: let a consumer group split a tenant into parts (#284) ([a78d569](https://github.com/urmzd/humagen-sdk/commit/a78d569b17964799aefabbe1ed60b746318a471e))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.82.0...v0.83.0)
+
+
 <!-- sr:release 0.82.0 -->
 ## 0.82.0 (2026-12-15)
 

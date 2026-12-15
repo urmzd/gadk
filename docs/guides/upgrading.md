@@ -82,7 +82,7 @@ use the old path can pin an SDK release from before the rename.
 | --- | --- |
 | Publishes to one tenant no longer wait on each other | Only publishes to the same run wait on each other. Two transactions that publish the same events in opposite orders can now deadlock, and Postgres cancels one of them; before, the tenant's lock ordered them. |
 | `PublishTx` no longer holds the tenant's lock until the caller's transaction ends | The event gets its position within milliseconds of the commit, from a goroutine of the publishing bus. Readers see it then, not at the commit itself. If the process stops first, a process reading the tenant positions it within 20 poll intervals (5 seconds by default). |
-| Positions are given in commit order | Consumers keep what they relied on: a position never appears before a lower one, so a cursor never skips an event that commits late. A rolled back publish takes no position. |
+| Each batch assigns positions to committed events in ID order | Consumers keep what they relied on: a position never appears before a lower one, so a cursor never skips an event that commits late. A rolled back publish takes no position. |
 | Readers are woken on one channel per tenant (`orchestration_event_channel`), and a process listens only to the tenants it reads | Before, every publish notified one channel, `orchestration_events`, and woke every listening process. This release still notifies that channel too, for processes of an earlier release. |
 | NOTIFY is sent once per positioning transaction, outside any write | Postgres serializes the commits of every transaction that notifies, across the server. A NOTIFY inside a write held that lock while the WAL reached disk; a transaction that only notifies does not wait for that. |
 | `Migrate` adds `orchestration_event_append`, `orchestration_event_position`, `orchestration_event_channel`, the index `orchestration_events_unpositioned` and the sequence `orchestration_events_unpositioned_seq`, and replaces the body of `orchestration_event_publish` | The first `Migrate` of this release builds the index with a scan of `orchestration_events`, which holds back writes to the table until it ends. The table holds at most `WithIndexTTL` (24 hours) of events. |
@@ -103,6 +103,12 @@ FROM (SELECT DISTINCT tenant FROM orchestration_events WHERE tseq < 0) t;
 ```
 
 Use the retention the bus runs with (`WithRetention`) in place of 1024.
+
+## Consumer groups can split a tenant into parts
+
+Additive. `bus.Subscription` gains `Partitions` and `Partition`. Zero, the value every existing subscription has, reads the whole tenant as before. With `Partitions` from 2 to `bus.MaxPartitions` (256), a subscription reads one part, from 0: an event's part comes from its run, or from its channel when it has no run (`bus.PartitionOf`). A consumer group keeps one lease and one cursor per part, under the group's name with the part, so several members read one tenant at once. A part seen for the first time starts at the lowest cursor the group keeps on the tenant. Dead events stay per group and tenant. `Migrate` adds the SQL function `orchestration_event_part`, which picks the same part as `bus.PartitionOf`.
+
+Turning parts on for a group in a running deployment: stop every member that reads the tenant whole before members read it in parts, or both handle the same events while they overlap.
 
 ## Fallback after a model configuration rejection
 

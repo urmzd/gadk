@@ -953,7 +953,7 @@ Verified against the code, and honest.
   caller's transaction, do not wait on each other. Once an event's
   transaction committed, a short transaction under the tenant's advisory
   lock gives every committed event without a position its position
-  (`tseq`), so positions follow commit order and readers never skip a late
+  (`tseq`), in event ID order within each batch. Readers never skip a late
   commit. Those transactions run one at a time per tenant, and each numbers
   every event waiting, so a busy tenant positions many events per
   transaction. Each one is followed by a NOTIFY on the tenant's own channel,
@@ -1004,7 +1004,9 @@ Verified against the code, and honest.
   5 minutes, and after 5 tries records it dead (`bus.Groups.Bury`) and moves
   past it. `Groups.Lag` reports what a group has not committed of what it
   accepts, and how old the oldest of it is; `bus.Redeliver` hands a dead
-  event to the handler again.
+  event to the handler again. A group can split a tenant into parts
+  (`Subscription.Partitions`), each with its own lease and cursor, so
+  several members read one tenant at once; a run's events stay in one part.
 - **The SDK owns definitions.** orchestration refuses the definition fields it cannot
   honor (dials, skills, memory, guardrails, compaction, harness tools, MCP allow
   lists) rather than ignoring them. See [orchestration-events.md](orchestration-events.md#7-definitions).

@@ -4,8 +4,9 @@
 // the hop limit, resume, the catch-up/live seam under concurrent publish,
 // slow-consumer isolation, resource release and retention, consumer groups
 // (one delivery per group, takeover when a member dies, and resume from the
-// committed cursor) and what a backend keeps about them: lag, dead events and
-// the retrying handler (GroupRecords).
+// committed cursor), groups split into parts (Partitions) and what a backend
+// keeps about them: lag, dead events and the retrying handler
+// (GroupRecords).
 //
 // Two properties are deliberately not asserted, because the bus does not
 // promise them: ordering between different runs or channels, and which events
@@ -13,11 +14,13 @@
 package bustest
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -487,6 +490,7 @@ func Run(t *testing.T, newBus Factory) {
 	})
 
 	t.Run("Groups", func(t *testing.T) { Groups(t, newBus) })
+	t.Run("Partitions", func(t *testing.T) { Partitions(t, newBus) })
 	t.Run("GroupRecords", func(t *testing.T) { GroupRecords(t, newBus) })
 }
 
@@ -653,6 +657,206 @@ func Groups(t *testing.T, newBus Factory) {
 		_ = s.Close()
 		if _, err := s.Recv(t.Context()); !errors.Is(err, bus.ErrClosed) {
 			t.Errorf("Recv after Close = %v, want bus.ErrClosed", err)
+		}
+	})
+}
+
+// Partitions holds a backend to consumer groups that split a tenant into
+// parts: the parts together deliver every event once, a run's events and a
+// channel's other events stay in one part and in order, each part has a
+// lease of its own, and a part seen for the first time starts at the
+// group's lowest cursor.
+func Partitions(t *testing.T, newBus Factory) {
+	part := func(sub bus.Subscription, i, n int) bus.Subscription {
+		sub.Partition, sub.Partitions = i, n
+		return sub
+	}
+
+	t.Run("PartsTogetherDeliverEveryEventOnceInOrder", func(t *testing.T) {
+		const parts = 3
+		b := newBus(t, Config{Retention: 64, Backlog: 256, Lease: time.Second})
+		var events []event.Envelope
+		for seq := uint64(1); seq <= 4; seq++ {
+			for r := range 8 {
+				events = append(events, text(Channel, fmt.Sprintf("run_%d", r), seq))
+			}
+		}
+		other := "slack://T01/C03"
+		for i := range 6 {
+			events = append(events, message(other, fmt.Sprintf("m%d", i), "hello"))
+		}
+		publish(t, b, events...)
+
+		byPart := make([][]member, parts)
+		for i := range parts {
+			s := consume(t, b, context.WithoutCancel(t.Context()), "observer", part(bus.Subscription{
+				Tenant: Tenant, Channels: []string{"slack://"}, Types: []string{"run", "message"},
+			}, i, parts))
+			ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+			got := make(chan member, len(events))
+			go collect(ctx, s, strconv.Itoa(i), got)
+			// Each part ends when nothing more arrives.
+			for {
+				select {
+				case d := <-got:
+					byPart[i] = append(byPart[i], d)
+					continue
+				case <-time.After(waitIdle):
+				}
+				break
+			}
+			cancel()
+		}
+
+		seen := map[string]int{}
+		partOfKey := map[string]int{}
+		for i, got := range byPart {
+			last := map[string]uint64{}
+			var lastPos uint64
+			for _, d := range got {
+				seen[d.Event.ID]++
+				if d.Pos <= lastPos {
+					t.Errorf("part %d: position %d after %d, want increasing", i, d.Pos, lastPos)
+				}
+				lastPos = d.Pos
+				key := d.Event.Run
+				if key == "" {
+					key = d.Event.Channel
+				}
+				if p, ok := partOfKey[key]; ok && p != i {
+					t.Errorf("%s is in parts %d and %d, want one", key, p, i)
+				}
+				partOfKey[key] = i
+				if want := bus.PartitionOf(d.Event, parts); want != i {
+					t.Errorf("%s came in part %d, PartitionOf says %d", d.Event.ID, i, want)
+				}
+				if d.Event.Run != "" {
+					if d.Event.Seq != last[d.Event.Run]+1 {
+						t.Errorf("part %d: %s after seq %d, want each run in order", i, d.Event.ID, last[d.Event.Run])
+					}
+					last[d.Event.Run] = d.Event.Seq
+				}
+			}
+		}
+		if len(seen) != len(events) {
+			t.Errorf("the parts delivered %d distinct events, want %d", len(seen), len(events))
+		}
+		for id, n := range seen {
+			if n != 1 {
+				t.Errorf("%s delivered %d times, want once", id, n)
+			}
+		}
+		used := 0
+		for _, got := range byPart {
+			if len(got) > 0 {
+				used++
+			}
+		}
+		if used < 2 {
+			t.Errorf("events went to %d of %d parts, want them spread", used, parts)
+		}
+	})
+
+	t.Run("EachPartHasALeaseOfItsOwn", func(t *testing.T) {
+		b := newBus(t, Config{Retention: 64, Backlog: 64, Lease: time.Second})
+		var zero, one string
+		for r := 0; zero == "" || one == ""; r++ {
+			run := fmt.Sprintf("run_%d", r)
+			switch bus.PartitionOf(text(Channel, run, 1), 2) {
+			case 0:
+				zero = cmp.Or(zero, run)
+			case 1:
+				one = cmp.Or(one, run)
+			}
+		}
+		ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+		defer cancel()
+		got := make(chan member, 16)
+		go collect(ctx, consume(t, b, ctx, "egress", part(on(Channel), 0, 2)), "a", got)
+		go collect(ctx, consume(t, b, ctx, "egress", part(on(Channel), 0, 2)), "a2", got)
+		go collect(ctx, consume(t, b, ctx, "egress", part(on(Channel), 1, 2)), "b", got)
+		publish(t, b, text(Channel, zero, 1), text(Channel, one, 1), text(Channel, zero, 2), text(Channel, one, 2))
+
+		members := map[string]map[string]bool{}
+		for _, d := range gather(t, got, 4) {
+			if members[d.Event.Run] == nil {
+				members[d.Event.Run] = map[string]bool{}
+			}
+			members[d.Event.Run][d.name] = true
+		}
+		idle(t, got)
+		if len(members[zero]) != 1 || members[zero]["b"] {
+			t.Errorf("part 0's run went to %v, want one member of part 0", members[zero])
+		}
+		if len(members[one]) != 1 || !members[one]["b"] {
+			t.Errorf("part 1's run went to %v, want part 1's member while part 0 is held", members[one])
+		}
+	})
+
+	t.Run("ANewPartStartsAtTheGroupsLowestCursor", func(t *testing.T) {
+		b := newBus(t, Config{Retention: 64, Backlog: 64, Lease: time.Second})
+		var before []event.Envelope
+		for r := range 4 {
+			before = append(before, text(Channel, fmt.Sprintf("run_%d", r), 1))
+		}
+		publish(t, b, before...)
+		whole, err := b.Consume(context.WithoutCancel(t.Context()), "observer", on(Channel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := recvGroup(t, whole, len(before))
+		if err := whole.Commit(t.Context(), read[len(read)-1].Pos); err != nil {
+			t.Fatal(err)
+		}
+		_ = whole.Close()
+
+		var after []event.Envelope
+		for r := range 4 {
+			after = append(after, text(Channel, fmt.Sprintf("run_%d", r), 2))
+		}
+		publish(t, b, after...)
+		ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+		defer cancel()
+		got := make(chan member, 16)
+		for i := range 2 {
+			go collect(ctx, consume(t, b, ctx, "observer", part(on(Channel), i, 2)), strconv.Itoa(i), got)
+		}
+		var seqs []uint64
+		for _, d := range gather(t, got, len(after)) {
+			seqs = append(seqs, d.Event.Seq)
+		}
+		idle(t, got)
+		for _, seq := range seqs {
+			if seq != 2 {
+				t.Errorf("a new part delivered seq %d, which the whole group had committed", seq)
+			}
+		}
+
+		lag, ok := b.(bus.Groups)
+		if !ok {
+			return
+		}
+		l, err := lag.Lag(t.Context(), "observer", part(on(Channel), 0, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.Cursor < read[len(read)-1].Pos {
+			t.Errorf("part 0's cursor = %d, want at least the whole group's %d", l.Cursor, read[len(read)-1].Pos)
+		}
+	})
+
+	t.Run("APartMustBeOneOfTheParts", func(t *testing.T) {
+		b := newBus(t, Config{Retention: 64, Backlog: 64})
+		for _, sub := range []bus.Subscription{
+			part(on(Channel), 2, 2), part(on(Channel), -1, 2), part(on(Channel), 0, -1),
+			part(on(Channel), 1, 0), part(on(Channel), 0, bus.MaxPartitions+1),
+		} {
+			if _, err := b.Consume(t.Context(), "egress", sub); !errors.Is(err, bus.ErrInvalid) {
+				t.Errorf("Consume with part %d of %d = %v, want bus.ErrInvalid", sub.Partition, sub.Partitions, err)
+			}
+			if _, err := b.Subscribe(t.Context(), sub); !errors.Is(err, bus.ErrInvalid) {
+				t.Errorf("Subscribe with part %d of %d = %v, want bus.ErrInvalid", sub.Partition, sub.Partitions, err)
+			}
 		}
 	})
 }

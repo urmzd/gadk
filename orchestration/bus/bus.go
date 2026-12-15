@@ -81,6 +81,13 @@
 // Commit takes one. A group seen for the first time starts at the oldest
 // event retained, exactly as a plain subscription does.
 //
+// A position never appears before a lower one, so a reader that has read
+// up to a position has read everything below it and never misses an event
+// that commits late. Events one writer publishes one after another (a
+// run's events, for example) have positions in that order. Events
+// published at once by different writers have positions in the order they
+// became visible: on Postgres, the order their transactions committed.
+//
 // # Handlers, dead events and lag
 //
 // Handle runs a handler on a consumer group: one event at a time, committed

@@ -193,9 +193,11 @@ func TestPostgresGroupSpansReplicas(t *testing.T) {
 	}
 }
 
-// A publish waits only on its own tenant: the lock is per tenant, not per
-// schema.
-func TestPostgresPublishLockIsPerTenant(t *testing.T) {
+// Positioning waits only on its own tenant's lock, which an earlier
+// release's publish holds until its transaction ends. While it is held a
+// publish to that tenant is written, and takes its position once the lock
+// is released; a publish to another tenant does not wait at all.
+func TestPostgresPositioningWaitsOnlyOnItsOwnTenant(t *testing.T) {
 	url := os.Getenv(postgresEnv)
 	if url == "" {
 		t.Skipf("set %s", postgresEnv)
@@ -221,10 +223,36 @@ func TestPostgresPublishLockIsPerTenant(t *testing.T) {
 	if err := b.Publish(ctx, other); err != nil {
 		t.Fatalf("a publish to globex waited on acme's lock: %v", err)
 	}
-	blocked, release := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer release()
-	if err := b.Publish(blocked, runEvent("run_1", 1)); err == nil {
-		t.Fatal("a publish to acme did not wait for acme's lock")
+
+	done := make(chan error, 1)
+	go func() { done <- b.Publish(t.Context(), runEvent("run_1", 1)) }()
+	count := func(query string) int {
+		var n int
+		if err := pool.QueryRow(t.Context(), query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for count(`SELECT count(*) FROM orchestration_events WHERE tenant = 'acme' AND tseq < 0`) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("a publish to acme did not write its event while acme's lock was held")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("a publish to acme positioned its event under another holder of acme's lock: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := count(`SELECT count(*) FROM orchestration_events WHERE tenant = 'acme' AND run = 'run_1' AND tseq = 1`); n != 1 {
+		t.Fatal("acme's event did not take position 1 once the lock was released")
 	}
 }
 
@@ -284,5 +312,35 @@ func TestPostgresMigrateNumbersRowsWrittenBeforePositions(t *testing.T) {
 	rows.Close()
 	if want := [][2]int64{{1, 1}, {2, 2}, {3, 3}}; !slices.Equal(got, want) {
 		t.Fatalf("acme's (position, seq) = %v, want %v", got, want)
+	}
+}
+
+// A deployment that renamed its tables from an older name keeps the id
+// sequence under the older name (ALTER TABLE RENAME does not rename it).
+// Publishing must not depend on the sequence's name.
+func TestPostgresPublishesOnATableRenamedFromAnOlderName(t *testing.T) {
+	url := os.Getenv(postgresEnv)
+	if url == "" {
+		t.Skipf("set %s", postgresEnv)
+	}
+	pool := newPostgresPool(t, url)
+	ctx := t.Context()
+	if _, err := pool.Exec(ctx, `CREATE TABLE older_events (
+	id bigserial PRIMARY KEY, tenant text NOT NULL, tseq bigint NOT NULL, channel text NOT NULL, type text NOT NULL,
+	run text NOT NULL DEFAULT '', seq bigint NOT NULL DEFAULT 0, event_id text NOT NULL,
+	body text NOT NULL, at timestamptz NOT NULL DEFAULT now());
+ALTER TABLE older_events RENAME TO orchestration_events`); err != nil {
+		t.Fatal(err)
+	}
+	b := bus.NewPostgres(pool)
+	if err := b.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish(ctx, runEvent("run_1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	var tseq int64
+	if err := pool.QueryRow(ctx, `SELECT tseq FROM orchestration_events WHERE run = 'run_1'`).Scan(&tseq); err != nil || tseq != 1 {
+		t.Fatalf("position = %d, %v; want 1", tseq, err)
 	}
 }

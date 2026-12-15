@@ -1,5 +1,26 @@
 # Changelog
 
+<!-- sr:release 0.82.0 -->
+## 0.82.0 (2026-12-15)
+
+### Features
+
+- **sandbox**: Kubernetes isolate driver, a pod per instance (#283) ([f0f0159](https://github.com/urmzd/humagen-sdk/commit/f0f01590625811ac5b523f915c6033f41a87c573))
+
+### Performance
+
+- **bus**: publish a workspace's events without one lock (#282) ([2ce4b62](https://github.com/urmzd/humagen-sdk/commit/2ce4b62eeea5d34b3a1b6b65a7095cf38964e56f))
+
+### Misc
+
+- **deps**: bump github.com/google/jsonschema-go from 0.4.3 to 0.4.4 (#275) ([f8b3558](https://github.com/urmzd/humagen-sdk/commit/f8b3558b40b1989fa71247eab67b8b7718793a2b))
+- **deps**: bump golang.org/x/sys from 0.50.0 to 0.51.0 (#277) ([f1ec82f](https://github.com/urmzd/humagen-sdk/commit/f1ec82f9eb759c98fc5154cd650e7a1420cca767))
+- **deps**: bump github.com/coder/websocket from 1.8.15 to 1.8.16 (#279) ([1b4e3ad](https://github.com/urmzd/humagen-sdk/commit/1b4e3adac363808920960a98410d730a707f2c1b))
+- **deps**: bump go.opentelemetry.io/otel from 1.47.0 to 1.48.0 (#278) ([7a07649](https://github.com/urmzd/humagen-sdk/commit/7a07649293b566cfd9662fe29373eee2422a6727))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.81.2...v0.82.0)
+
+
 <!-- sr:release 0.81.2 -->
 ## 0.81.2 (2026-12-14)
 

@@ -138,11 +138,13 @@ type Sandbox struct {
 	instances RunInstances
 
 	agentOpts []native.Option
-	knowledge func(tenant string, sources []string) native.Retriever
-	replicas  int
-	buffer    int
-	poll      time.Duration
-	logger    *slog.Logger
+	// requestOpts adds options per request; see WithRequestAgentOptions.
+	requestOpts func(Request) []native.Option
+	knowledge   func(tenant string, sources []string) native.Retriever
+	replicas    int
+	buffer      int
+	poll        time.Duration
+	logger      *slog.Logger
 
 	mu         sync.Mutex
 	deployed   map[string]string // "<agent>@<rev>" -> deployment name
@@ -301,6 +303,27 @@ func WithCallTool(name string) SandboxOption {
 // builds: the provider table, an offline script, a retriever, loop bounds.
 func WithAgentOptions(opts ...native.Option) SandboxOption {
 	return func(s *Sandbox) { s.agentOpts = append(s.agentOpts, opts...) }
+}
+
+// WithRequestAgentOptions passes options through to the native.Runner of
+// one request, chosen by fn after the options of WithAgentOptions: a host
+// turns an option on for some runs only, such as a wrap-up step
+// (native.WithWrapUp) for runs asked for a review. fn returns nil for a
+// request it adds nothing to. It sees the request the runtime handed the
+// turn, a host's changes to its copy of the pinned definition included.
+func WithRequestAgentOptions(fn func(Request) []native.Option) SandboxOption {
+	return func(s *Sandbox) { s.requestOpts = fn }
+}
+
+// agentOptions are the options of one request's native.Runner: the
+// sandbox's logger, the host's options, then the request's own, then the
+// turn's tools.
+func (s *Sandbox) agentOptions(req Request, tools native.Tools) []native.Option {
+	opts := append([]native.Option{native.WithLogger(s.logger)}, s.agentOpts...)
+	if s.requestOpts != nil {
+		opts = append(opts, s.requestOpts(req)...)
+	}
+	return append(opts, native.WithTools(tools))
 }
 
 // WithKnowledge grounds turns in a knowledge store.
@@ -792,7 +815,7 @@ func (s *Sandbox) runTask(ctx context.Context, rt tool.Runtime, input []byte) ([
 	// The sandbox's logger goes first so a host's own agent options can
 	// replace it; it is where a granted tool the turn had to drop is
 	// reported to the operator.
-	opts := append(append([]native.Option{native.WithLogger(s.logger)}, s.agentOpts...), native.WithTools(tools))
+	opts := s.agentOptions(req, tools)
 	if req.Compaction != nil {
 		opts = append(opts, native.WithCompaction(*req.Compaction))
 	}
@@ -869,8 +892,7 @@ func (s *Sandbox) ToolsFor(ctx context.Context, req Request) (native.Granted, er
 		return native.Granted{}, err
 	}
 	rev.Spec.Tools = granted
-	opts := append(append([]native.Option{native.WithLogger(s.logger)}, s.agentOpts...), native.WithTools(tools))
-	return native.ResolveTools(rev, opts...)
+	return native.ResolveTools(rev, s.agentOptions(req, tools)...)
 }
 
 // claim puts the turn's claim on an instance on ctx, and returns how to

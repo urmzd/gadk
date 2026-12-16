@@ -131,7 +131,7 @@ What changes for existing callers of the agent loop, `orchestration/runtime` and
 
 ## A wrap-up step before the step limit
 
-What changes for callers of the agent loop and `orchestration/turn/native`:
+What changes for callers of the agent loop, `orchestration/turn/native` and `orchestration/runtime`:
 
 | Change | Effect |
 | --- | --- |
@@ -139,7 +139,7 @@ What changes for callers of the agent loop and `orchestration/turn/native`:
 | `native.Parked.WrapUp` is new | Additive and left out of the JSON when nil. A batch at the wrap-up step that parks records the tools the step offered, and the continuation runs the batch with only those. A record written before reads as a batch at any other step. |
 | `agent.Config.WrapUpLastStep`, `agent.Config.WrapUpTools`, `agent.Config.WrapUpResume` and `agent.WithWrapUpLastStep(tools...)` are new | Additive. The zero values keep the last step as it was. Sub-agents do not inherit them. |
 | `agent.AtWrapUpStep(ctx)`, `agent.WrapUpStepTools(ctx)` and `native.AtWrapUpStep(ctx)` are new | Additive. They report the wrap-up step only in a model call or tool call made at it. |
-| `runtime.WithRequestAgentOptions(fn)` is new | Additive. `fn` adds native options to one request's runner, after `WithAgentOptions`, so a host can give some runs a wrap-up step and leave the rest as they were. `runtime.Sandbox.Turn` now also returns `Forced` and `ForcedReason`, which it dropped before, so a host around the sandbox reads a forced answer as forced. |
+| `runtime.WithRequestAgentOptions(fn)` is new | Additive. `fn` adds native options to one run's turn, after `WithAgentOptions`, so a host can give some runs a wrap-up step and leave the rest as they were. A delegated sub-task gets nothing from `fn`; a child run does. `ToolsFor` calls `fn` too. A second call replaces the first. |
 
 ## A step limit per agent, and a forced final answer in flow
 

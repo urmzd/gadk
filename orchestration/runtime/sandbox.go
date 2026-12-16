@@ -306,21 +306,34 @@ func WithAgentOptions(opts ...native.Option) SandboxOption {
 }
 
 // WithRequestAgentOptions passes options through to the native.Runner of
-// one request, chosen by fn after the options of WithAgentOptions: a host
-// turns an option on for some runs only, such as a wrap-up step
-// (native.WithWrapUp) for runs asked for a review. fn returns nil for a
-// request it adds nothing to. It sees the request the runtime handed the
-// turn, a host's changes to its copy of the pinned definition included.
+// one run's turn, chosen by fn: a host turns an option on for some runs
+// only, such as a wrap-up step (native.WithWrapUp) for runs asked for a
+// review. fn returns nil for a request it adds nothing to.
+//
+//   - fn sees the request the runtime handed the turn, a host's changes to
+//     its copy of the pinned definition included. ToolsFor calls it too,
+//     with the request it was given.
+//   - A delegated sub-task (a delegation with no Delegator) is not a run and
+//     gets nothing from fn: its request copies the parent's tenant, origin,
+//     source and files, and its text is the parent model's words, so it
+//     would read as the parent's. A sub-agent inherits no wrap-up step
+//     either. A child run (WithSessionRuntime) is a run, and fn sees it.
+//   - Its options come after those of WithAgentOptions, so an option given
+//     both ways takes fn's value. The request's compaction budget and the
+//     knowledge retriever (WithKnowledge) come after fn's.
+//   - fn runs on the goroutine of each turn, so turns call it concurrently.
+//   - A second WithRequestAgentOptions replaces the first.
 func WithRequestAgentOptions(fn func(Request) []native.Option) SandboxOption {
 	return func(s *Sandbox) { s.requestOpts = fn }
 }
 
 // agentOptions are the options of one request's native.Runner: the
-// sandbox's logger, the host's options, then the request's own, then the
-// turn's tools.
-func (s *Sandbox) agentOptions(req Request, tools native.Tools) []native.Option {
+// sandbox's logger, the host's options, then the request's own unless it is
+// a delegated sub-task's (see WithRequestAgentOptions), then the turn's
+// tools.
+func (s *Sandbox) agentOptions(req Request, subTask bool, tools native.Tools) []native.Option {
 	opts := append([]native.Option{native.WithLogger(s.logger)}, s.agentOpts...)
-	if s.requestOpts != nil {
+	if s.requestOpts != nil && !subTask {
 		opts = append(opts, s.requestOpts(req)...)
 	}
 	return append(opts, native.WithTools(tools))
@@ -815,7 +828,7 @@ func (s *Sandbox) runTask(ctx context.Context, rt tool.Runtime, input []byte) ([
 	// The sandbox's logger goes first so a host's own agent options can
 	// replace it; it is where a granted tool the turn had to drop is
 	// reported to the operator.
-	opts := s.agentOptions(req, tools)
+	opts := s.agentOptions(req, task.Sub != "", tools)
 	if req.Compaction != nil {
 		opts = append(opts, native.WithCompaction(*req.Compaction))
 	}
@@ -892,7 +905,7 @@ func (s *Sandbox) ToolsFor(ctx context.Context, req Request) (native.Granted, er
 		return native.Granted{}, err
 	}
 	rev.Spec.Tools = granted
-	return native.ResolveTools(rev, s.agentOptions(req, tools)...)
+	return native.ResolveTools(rev, s.agentOptions(req, false, tools)...)
 }
 
 // claim puts the turn's claim on an instance on ctx, and returns how to

@@ -209,6 +209,47 @@ func TestRequestAgentOptionsReachOnlyTheirRequest(t *testing.T) {
 	}
 }
 
+// An option a host gives per request comes after the sandbox's own, so a
+// limit given both ways takes the request's.
+func TestRequestAgentOptionsComeAfterTheSandboxsOwn(t *testing.T) {
+	t.Parallel()
+
+	ws, err := workspace.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &stopsWhenTold{}
+	tools := tool.NewRegistry()
+	plane := controlplane.NewMemory(inproc.NewFactory(tools, ws), metrics.Nop())
+	s, err := runtime.NewSandbox(plane, tools, newSpecs(),
+		runtime.WithAgentOptions(
+			native.WithMaxIter(1),
+			native.WithForceFinal(limitPrompt),
+			native.WithProvider(native.ProviderOffline, func(native.Spec) (sdktypes.Provider, error) { return model, nil })),
+		runtime.WithRequestAgentOptions(func(runtime.Request) []native.Option {
+			return []native.Option{native.WithMaxIter(2)}
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, newExecutor(""), runtime.WithRuntime(s))
+	h.specs.revise("docs-bot", "v1")
+	h.work(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	acc, err := accept(ctx, h.rt, tag("docs-bot", "Ev-request-order", "hello"))
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	if out, err := h.rt.Result(ctx, acc.RunID); err != nil || !out.Forced {
+		t.Fatalf("Result = %+v, %v; want a forced answer", out, err)
+	}
+	if n := model.calls.Load(); n != 3 {
+		t.Errorf("the model was called %d times, want the request's 2 steps and the forced call", n)
+	}
+}
+
 // A run that finishes on its own is not marked forced.
 func TestACompletedRunIsNotMarkedForced(t *testing.T) {
 	t.Parallel()

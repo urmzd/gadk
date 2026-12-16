@@ -7,4 +7,4 @@ capture=$(mktemp)
 trap 'rm -f "$capture"' EXIT
 printf '\033[38;2;177;207;153m$\033[0m go run ./examples/quickstart/offline\n\n' > "$capture"
 go run ./examples/quickstart/offline >> "$capture"
-HUMAGEN_TOOL_CALL_CAPTURE="$capture" teasr run --scene agent-basic
+HUMAGEN_TOOL_CALL_CAPTURE="$capture" anyshot run --scene agent-basic

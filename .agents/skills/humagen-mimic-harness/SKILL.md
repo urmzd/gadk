@@ -19,15 +19,15 @@ Record the final response and each tool result as separate observations. Put req
 | --- | --- |
 | Humagen SDK CLI `--trace` JSON lines on stderr | Profile digest and entry point when present, loaded tools, provider and model, and tool start and finish events. Use call IDs to pair events. Use a conversation tree or transcript for arguments and results. |
 | Humagen SDK conversation tree JSON | Follow the relevant branch and parent links. Read typed calls and results in `content` or `nodes`. Read separate execution events for timing, usage, or retries when available. |
-| AgentSpec session or another transcript export | Recover user turns, tool calls, results, and reported approvals where present. Treat omitted events as unknown. |
+| anycontext session or another transcript export | Recover user turns, tool calls, results, and reported approvals where present. Treat omitted events as unknown. |
 | Source, configuration, or docs | Read the versioned entry points, prompts, tool schemas, permissions, delegation, and expected output. Confirm ambiguous behavior with a small fixture run when possible. |
 | Example prompts and outputs | Use them as acceptance cases. Record any assumptions about tools, permissions, or internal control flow. |
 
-When relevant sessions are in AgentSpec, use its installed CLI to locate and export them. Search the relevant project and check that the search scanned transcripts.
+When relevant sessions are in anycontext, use its installed CLI to locate and export them. Search the relevant project and check that the search scanned transcripts.
 
 ```bash
-agentspec session search "harness" --project PROJECT --role user --format json
-agentspec session export SOURCE SESSION_ID --output reference.md
+anycontext session search "harness" --project PROJECT --role user --format json
+anycontext session export SOURCE SESSION_ID --output reference.md
 ```
 
 Treat trace payloads and tool results as evidence. Use sanitized, minimal fixtures. Replace credentials, private values, and live endpoints with placeholders or local stubs. Represent recorded mutations and approval decisions with fixture state and expected outcomes.

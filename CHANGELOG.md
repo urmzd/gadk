@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 0.86.0 -->
+## 0.86.0 (2026-12-16)
+
+### Features
+
+- **native**: let a host choose the tools each step offers (#291) ([f0b21d1](https://github.com/urmzd/humagen-sdk/commit/f0b21d14ec53ff18ae762c92273eda92fe6a5645))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.85.0...v0.86.0)
+
+
 <!-- sr:release 0.85.0 -->
 ## 0.85.0 (2026-12-16)
 

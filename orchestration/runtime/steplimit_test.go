@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	sdktypes "github.com/urmzd/humagen-sdk/agent/types"
 	"github.com/urmzd/humagen-sdk/orchestration/event"
 	"github.com/urmzd/humagen-sdk/orchestration/runtime"
+	"github.com/urmzd/humagen-sdk/orchestration/turn"
 	"github.com/urmzd/humagen-sdk/orchestration/turn/native"
 	"github.com/urmzd/humagen-sdk/sandbox/controlplane"
 	"github.com/urmzd/humagen-sdk/sandbox/metrics"
@@ -92,6 +94,59 @@ func TestAForcedAnswerCompletesTheRunAndSaysSo(t *testing.T) {
 	}
 	if n := model.calls.Load(); n != 2 {
 		t.Errorf("the model was called %d times, want one step and the forced call", n)
+	}
+}
+
+// A host that wraps the sandbox in a turn.Runtime of its own reads the
+// turn's result from Sandbox.Turn: a forced answer is marked there too, so
+// the host can act on a turn that stopped at its step limit.
+func TestASandboxedTurnsResultSaysItWasForced(t *testing.T) {
+	t.Parallel()
+
+	ws, err := workspace.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &stopsWhenTold{}
+	tools := tool.NewRegistry()
+	plane := controlplane.NewMemory(inproc.NewFactory(tools, ws), metrics.Nop())
+	s, err := runtime.NewSandbox(plane, tools, newSpecs(), runtime.WithAgentOptions(
+		native.WithMaxIter(1),
+		native.WithForceFinal(limitPrompt),
+		native.WithProvider(native.ProviderOffline, func(native.Spec) (sdktypes.Provider, error) { return model, nil })))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var results []turn.Result
+	host := turn.Func(func(ctx context.Context, def turn.Pinned, in turn.Input, emit func(context.Context, event.Body) error) (turn.Result, error) {
+		res, err := s.Turn(ctx, def, in, emit)
+		mu.Lock()
+		results = append(results, res)
+		mu.Unlock()
+		return res, err
+	})
+	h := newHarness(t, newExecutor(""), runtime.WithRuntime(host))
+	h.specs.revise("docs-bot", "v1")
+	h.work(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	acc, err := accept(ctx, h.rt, tag("docs-bot", "Ev-step-limit-host", "hello"))
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	if _, err := h.rt.Result(ctx, acc.RunID); err != nil {
+		t.Fatalf("Result: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(results) != 1 {
+		t.Fatalf("the host read %d turn results, want 1", len(results))
+	}
+	res := results[0]
+	if res.Text != "I stopped at my step limit." || !res.Forced || !strings.Contains(res.ForcedReason, sdktypes.ErrMaxIterations.Error()) {
+		t.Fatalf("the host read %+v, want the forced answer marked forced at the iteration limit", res)
 	}
 }
 

@@ -401,7 +401,10 @@ func (s *Sandbox) Turn(ctx context.Context, def turnrt.Pinned, in turnrt.Input, 
 	req.Repository = in.Repository
 	out, err := s.execute(ctx, req, emit)
 	report(ctx, out)
-	res := turnrt.Result{Text: out.Text, Prompt: out.Prompt, Citations: out.Citations, Stopped: out.Stopped}
+	// A host around the sandbox reads the turn from this result, so a
+	// forced answer is marked here as well as in the outcome reported.
+	res := turnrt.Result{Text: out.Text, Prompt: out.Prompt, Citations: out.Citations, Stopped: out.Stopped,
+		Forced: out.Forced, ForcedReason: out.ForcedReason}
 	if err != nil {
 		return res, err
 	}

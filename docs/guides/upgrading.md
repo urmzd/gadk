@@ -135,9 +135,10 @@ What changes for callers of the agent loop and `orchestration/turn/native`:
 
 | Change | Effect |
 | --- | --- |
-| `native.WithWrapUp(prompt, tools...)` is new | Additive. Without it nothing changes. With it the last step of a turn with work pending carries a wrap-up note and offers only the named tools the turn has, or no tools. A text answer at the step ends the turn with `Result.Forced` set. The step counts toward `MaxSteps`. A spec with `FailAtStepLimit` gets no wrap-up step. |
-| `agent.Config.WrapUpLastStep`, `agent.Config.WrapUpTools` and `agent.WithWrapUpLastStep(tools...)` are new | Additive. The zero values keep the last step as it was. Sub-agents do not inherit them. |
-| `agent.AtWrapUpStep(ctx)` and `native.AtWrapUpStep(ctx)` are new | Additive. They report true only in a tool call made at the wrap-up step. |
+| `native.WithWrapUp(prompt, tools...)` is new | Additive. Without it nothing changes. With it the last step of a turn with work pending carries a wrap-up note and offers only the named tools the turn has, or no tools. A turn that ends at the step has `Result.Forced` set. The step counts toward `MaxSteps`, so `MaxSteps: 1` has none. A spec with `FailAtStepLimit` gets no wrap-up step. |
+| `native.Parked.WrapUp` is new | Additive and left out of the JSON when nil. A batch at the wrap-up step that parks records the tools the step offered, and the continuation runs the batch with only those. A record written before reads as a batch at any other step. |
+| `agent.Config.WrapUpLastStep`, `agent.Config.WrapUpTools`, `agent.Config.WrapUpResume` and `agent.WithWrapUpLastStep(tools...)` are new | Additive. The zero values keep the last step as it was. Sub-agents do not inherit them. |
+| `agent.AtWrapUpStep(ctx)`, `agent.WrapUpStepTools(ctx)` and `native.AtWrapUpStep(ctx)` are new | Additive. They report the wrap-up step only in a model call or tool call made at it. |
 
 ## A step limit per agent, and a forced final answer in flow
 

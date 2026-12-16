@@ -372,7 +372,7 @@ The parent model sees the same facts. A forced delegation result starts with a n
 
 `agent.Config.WrapUpAt` and `WithWrapUpAt` give the same note to any agent, a top-level one included.
 
-`agent.Config.WrapUpLastStep` and `WithWrapUpLastStep(tools...)` make the last turn before the cap a wrap-up step. A note says it is the last step and names its tools, and only the named tools can be called. A text answer at the step ends the run as forced. A tool called at the step sees `agent.AtWrapUpStep(ctx)` true. Sub-agents do not inherit it.
+`agent.Config.WrapUpLastStep` and `WithWrapUpLastStep(tools...)` make the last turn before the cap a wrap-up step. A note, sent with that call only, says it is the last step and names its tools, and only the named tools can be called. A run that ends at the step, with a text answer, `final_answer` or a stop tool, is forced. The step's model call and tool calls see `agent.AtWrapUpStep(ctx)` true and `agent.WrapUpStepTools(ctx)` names the tools. A cap of 1 has no wrap-up step. `WrapUpResume` starts a run at the step, for a host that continues a parked batch asked there. Sub-agents do not inherit it.
 
 ## Private scratch
 

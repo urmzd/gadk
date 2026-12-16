@@ -104,6 +104,9 @@ func TestTheWrapUpStepOffersOnlyTheNamedTools(t *testing.T) {
 	if forced := reqs[3]; len(forced.Tools) != 0 || !strings.Contains(requestBody(forced), DefaultForceFinalPrompt) {
 		t.Errorf("the forced call kept tools %v", toolNames(forced))
 	}
+	if strings.Contains(requestBody(reqs[3]), "<wrap_up>") {
+		t.Error("the wrap-up step's note was added to the conversation, want it sent with the step's call only")
+	}
 
 	if got := lookup.calls(); !slices.Equal(got, []bool{false, false}) {
 		t.Errorf("lookup calls at the wrap-up step = %v, want [false false]", got)
@@ -117,14 +120,10 @@ func TestTheWrapUpStepOffersOnlyTheNamedTools(t *testing.T) {
 	if stream.iterations != 4 {
 		t.Errorf("iterations = %d, want 4", stream.iterations)
 	}
-	var notes int
 	for _, d := range deltas {
 		if in, ok := d.(types.InjectedDelta); ok && in.Mode == "wrap_up" {
-			notes++
+			t.Errorf("the wrap-up step's note was appended to the conversation: %+v", in)
 		}
-	}
-	if notes != 1 {
-		t.Errorf("wrap_up InjectedDeltas = %d, want 1", notes)
 	}
 }
 
@@ -263,15 +262,147 @@ func TestAtWrapUpStepMark(t *testing.T) {
 	if AtWrapUpStep(ctx) {
 		t.Fatal("a bare context is marked")
 	}
-	if withWrapUpStep(ctx, false) != ctx {
+	if _, ok := WrapUpStepTools(ctx); ok {
+		t.Fatal("a bare context names wrap-up tools")
+	}
+	if withWrapUpStep(ctx, false, nil) != ctx {
 		t.Error("an unmarked context gained a value")
 	}
-	marked := withWrapUpStep(ctx, true)
-	if !AtWrapUpStep(marked) {
-		t.Fatal("the mark is not read back")
+	marked := withWrapUpStep(ctx, true, []string{"submit"})
+	if tools, ok := WrapUpStepTools(marked); !AtWrapUpStep(marked) || !ok || !slices.Equal(tools, []string{"submit"}) {
+		t.Fatalf("the mark reads back as %v %v %v", AtWrapUpStep(marked), tools, ok)
 	}
-	if AtWrapUpStep(withWrapUpStep(marked, false)) {
+	cleared := withWrapUpStep(marked, false, []string{"submit"})
+	if _, ok := WrapUpStepTools(cleared); AtWrapUpStep(cleared) || ok {
 		t.Error("a sub-agent's turn keeps its parent's mark")
+	}
+}
+
+// The model call of the wrap-up step carries the mark too, with the tools
+// it offers, so a hook that decides about the step's calls before they run
+// knows which can run.
+func TestTheWrapUpStepsModelCallKnowsItsTools(t *testing.T) {
+	var mu sync.Mutex
+	var seen [][]string
+	hook := Hooks{Name: "watch", AfterModelCall: func(ctx context.Context, _ *AfterModelCallEvent) error {
+		mu.Lock()
+		defer mu.Unlock()
+		tools, _ := WrapUpStepTools(ctx)
+		seen = append(seen, tools)
+		return nil
+	}}
+	p := lookupsThen(1, agenttest.TextResponse("done"))
+	a := must.Get(New(Config{
+		Name: "reviewer", Provider: p, MaxIter: 2, Hooks: []Hooks{hook},
+		Tools: types.NewToolRegistry(lookupTool(), (&stepTool{name: "submit"}).tool()),
+	}, WithWrapUpLastStep("submit")))
+	if _, _, err := runToEnd(a); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if len(seen) != 2 || seen[0] != nil || !slices.Equal(seen[1], []string{"submit"}) {
+		t.Fatalf("model calls saw wrap-up tools %v, want none then [submit]", seen)
+	}
+}
+
+// A run that ends at the wrap-up step through final_answer, in tool output
+// mode, or through a StopAtTools tool, is reported as forced, as one that
+// answers in text is: the work may be unfinished.
+func TestARunThatStopsAtTheWrapUpStepIsForced(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cfg   Config
+		final []types.Delta
+	}{
+		"final_answer": {
+			cfg:   Config{ResponseSchema: cityPopulationSchema, OutputMode: OutputTool},
+			final: agenttest.ToolCallResponse("f1", FinalAnswerToolName, map[string]any{"city": "Tokyo"}),
+		},
+		"a stop tool": {
+			cfg:   Config{StopAtTools: []string{"submit"}},
+			final: agenttest.ToolCallResponse("s1", "submit", map[string]any{}),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := lookupsThen(1, tc.final)
+			cfg := tc.cfg
+			cfg.Name, cfg.Provider, cfg.MaxIter = "reviewer", p, 2
+			cfg.Tools = types.NewToolRegistry(lookupTool(), (&stepTool{name: "submit"}).tool())
+			a := must.Get(New(cfg, WithWrapUpLastStep("submit")))
+			stream, _, err := runToEnd(a)
+			if err != nil {
+				t.Fatalf("run failed: %v", err)
+			}
+			if stream.StopToolCallID() == "" {
+				t.Fatal("the run did not end at the stop tool")
+			}
+			reason, forced := stream.Forced()
+			if !forced || !strings.Contains(reason, "wrap-up step") {
+				t.Errorf("Forced() = %q, %v; want the run marked as ended at the wrap-up step", reason, forced)
+			}
+			if stream.iterations != 2 || p.CallCount() != 2 {
+				t.Errorf("iterations %d after %d calls, want 2 and 2", stream.iterations, p.CallCount())
+			}
+		})
+	}
+}
+
+// A cap of 1 has no wrap-up step: its only turn is its first, made before
+// any work is pending, so it offers every tool and carries no note.
+func TestACapOfOneHasNoWrapUpStep(t *testing.T) {
+	p := lookupsThen(1, agenttest.TextResponse("forced"))
+	a := must.Get(New(Config{
+		Name: "reviewer", Provider: p, MaxIter: 1, OnMaxIter: MaxIterForceFinal,
+		Tools: types.NewToolRegistry(lookupTool(), (&stepTool{name: "submit"}).tool()),
+	}, WithWrapUpLastStep("submit")))
+	stream, _, err := runToEnd(a)
+	if err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	reqs := p.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("requests = %d, want the step and the forced call", len(reqs))
+	}
+	if got := toolNames(reqs[0]); !slices.Equal(got, []string{"lookup", "submit"}) || strings.Contains(requestBody(reqs[0]), "<wrap_up>") {
+		t.Errorf("the only step offered %v, or carried a note", got)
+	}
+	if reason, forced := stream.Forced(); !forced || strings.Contains(reason, "wrap-up") {
+		t.Errorf("Forced() = %q, %v; want the forced answer at the limit", reason, forced)
+	}
+}
+
+// A run that continues a batch asked at the wrap-up step (WrapUpResume)
+// runs it at that step again: only the step's tools run, with the mark,
+// and the limit follows, however many turns MaxIter allows.
+func TestAResumedWrapUpStepRunsOnlyItsTools(t *testing.T) {
+	lookup, submit := &stepTool{name: "lookup"}, &stepTool{name: "submit"}
+	// The first response is the recorded batch the run continues.
+	p := &agenttest.ScriptedProvider{Responses: [][]types.Delta{
+		append(agenttest.ToolCallResponse("s1", "submit", map[string]any{}), agenttest.ToolCallResponse("l1", "lookup", map[string]any{})...),
+		agenttest.TextResponse("forced"),
+	}}
+	a := must.Get(New(Config{
+		Name: "reviewer", Provider: p, MaxIter: 5, OnMaxIter: MaxIterForceFinal,
+		Tools:          types.NewToolRegistry(lookup.tool(), submit.tool()),
+		WrapUpLastStep: true, WrapUpTools: []string{"submit"}, WrapUpResume: true,
+	}))
+	stream, _, err := runToEnd(a)
+	if err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if got := submit.calls(); !slices.Equal(got, []bool{true}) {
+		t.Errorf("submit calls at the wrap-up step = %v, want [true]", got)
+	}
+	if got := lookup.calls(); len(got) != 0 {
+		t.Errorf("lookup ran %d times, want never: the step withheld it", len(got))
+	}
+	reqs := p.Requests()
+	if len(reqs) != 2 || len(reqs[1].Tools) != 0 {
+		t.Fatalf("requests = %d, want the step and the forced call at the limit", len(reqs))
+	}
+	if !slices.Equal(toolNames(reqs[0]), []string{"submit"}) {
+		t.Errorf("the resumed step offered %v, want only submit", toolNames(reqs[0]))
+	}
+	if _, forced := stream.Forced(); !forced {
+		t.Error("the run is not forced at the limit")
 	}
 }
 
@@ -282,5 +413,42 @@ func TestASubAgentDoesNotInheritTheWrapUpStep(t *testing.T) {
 	child := childConfig(t, parent, SubAgentDef{Name: "worker", Description: "w", Provider: &namedProvider{id: "worker"}})
 	if child.WrapUpLastStep || child.WrapUpTools != nil {
 		t.Fatalf("child wrap-up step = %v %v, want none", child.WrapUpLastStep, child.WrapUpTools)
+	}
+}
+
+// A handoff member with a larger cap gets its own wrap-up step, with its
+// own note, after the entry agent's: the note goes with each step's call.
+func TestAHandoffMembersOwnLastStepGetsItsNote(t *testing.T) {
+	planner := &agenttest.ScriptedProvider{Responses: [][]types.Delta{
+		agenttest.ToolCallResponse("l0", "lookup", map[string]any{"n": 0}),
+		agenttest.ToolCallResponse("h1", "handoff_to_worker", map[string]any{}),
+	}}
+	worker := &agenttest.ScriptedProvider{Responses: [][]types.Delta{
+		agenttest.ToolCallResponse("l1", "lookup", map[string]any{"n": 1}),
+		agenttest.TextResponse("worker done"),
+	}}
+	a := must.Get(New(Config{
+		Name: "planner", Provider: planner, MaxIter: 2,
+		Tools: types.NewToolRegistry(lookupTool()),
+	}, WithWrapUpLastStep("handoff_to_worker"), WithHandoffs(HandoffDef{Name: "worker", Provider: worker, MaxIter: 4})))
+	stream, _, err := runToEnd(a)
+	if err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	preqs, wreqs := planner.Requests(), worker.Requests()
+	if len(preqs) != 2 || len(wreqs) != 2 {
+		t.Fatalf("requests = %d planner, %d worker; want 2 and 2", len(preqs), len(wreqs))
+	}
+	if !strings.Contains(requestBody(preqs[1]), "This is your last step.") || !slices.Equal(toolNames(preqs[1]), []string{"handoff_to_worker"}) {
+		t.Errorf("the planner's wrap-up step offered %v:\n%s", toolNames(preqs[1]), requestBody(preqs[1]))
+	}
+	if strings.Contains(requestBody(wreqs[0]), "<wrap_up>") {
+		t.Error("the worker's first step carried a wrap-up note")
+	}
+	if body := requestBody(wreqs[1]); strings.Count(body, "This is your last step.") != 1 || !strings.Contains(body, "used 3 of 4 iterations") {
+		t.Errorf("the worker's own last step has no note of its own:\n%s", body)
+	}
+	if _, forced := stream.Forced(); !forced {
+		t.Error("the worker's answer at its wrap-up step is not marked")
 	}
 }

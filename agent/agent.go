@@ -199,22 +199,33 @@ type Config struct {
 	// still states the turns that remain.
 	WrapUpPrompt string
 	// WrapUpLastStep makes the last model turn of a user turn a wrap-up
-	// step when work is still pending: a wrap-up note says it is the last
-	// step and names the tools it offers, and only the tools WrapUpTools
-	// names can be called in it. The model can then still finish with one
-	// of them, such as a tool that submits its result, instead of reaching
-	// the limit with every tool withheld. It has no effect without a
-	// MaxIter cap. A text answer given at the step ends the run and is
-	// reported as forced (EventStream.Forced), because the work may be
-	// unfinished. Tool calls made at the step run with AtWrapUpStep true
-	// in their context; the run then reaches its limit, where OnMaxIter
-	// decides. Sub-agents do not inherit it. See WithWrapUpLastStep.
+	// step when work is still pending: a wrap-up note, sent with that call
+	// only, says it is the last step and names the tools it offers, and
+	// only the tools WrapUpTools names can be called in it. The model can
+	// then still finish with one of them, such as a tool that submits its
+	// result, instead of reaching the limit with every tool withheld. It
+	// has no effect without a MaxIter cap. A cap of 1 has no wrap-up step:
+	// its only turn is the first, before any work is pending. A run that
+	// ends at the step, with a text answer, final_answer or a StopAtTools
+	// tool, is reported as forced (EventStream.Forced), because the work
+	// may be unfinished. The step's model call and tool calls run with
+	// AtWrapUpStep true in their context; after its tool calls the run
+	// reaches its limit, where OnMaxIter decides. Sub-agents do not
+	// inherit it. See WithWrapUpLastStep.
 	WrapUpLastStep bool
 	// WrapUpTools are the tools the wrap-up step offers, by name. A name the
 	// turn has no tool for is skipped. With none left the step offers no
 	// tools, so the model must answer. The final_answer tool of a run in
 	// tool output mode is always offered.
 	WrapUpTools []string
+	// WrapUpResume starts a run with WrapUpLastStep at its wrap-up step: the
+	// run continues a batch of tool calls that was asked at that step, and
+	// its first model call returns that batch, as a host's replay of a
+	// parked turn does. The batch then runs as it would have at the step,
+	// with only WrapUpTools and AtWrapUpStep true, and the run reaches its
+	// limit right after it. Set WrapUpTools to the tools the step offered
+	// (WrapUpStepTools).
+	WrapUpResume bool
 
 	// Dials are the agent's model-neutral generation intents, sent with every
 	// call and compiled for the model that serves it (see types.ResolveDials).
@@ -1512,9 +1523,11 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 		// forcedSpent records that the configured forced tool choice has
 		// been used, so it applies to one turn per run.
 		forcedSpent bool
-		// wrapped records that this user turn has had its wrap-up note,
-		// and lastNoted that it has had the wrap-up step's note.
-		wrapped, lastNoted bool
+		// wrapped records that this user turn has had its wrap-up note.
+		wrapped bool
+		// resumeAtWrapUp starts the run at its wrap-up step
+		// (Config.WrapUpResume), on its first pass only.
+		resumeAtWrapUp = a.cfg.WrapUpResume && a.cfg.WrapUpLastStep
 		// endedAtWrapUp records that the run ended with an answer given at
 		// the wrap-up step, a call iterCount already counts.
 		endedAtWrapUp bool
@@ -1546,7 +1559,7 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 	finish := func() (bool, error) {
 		resumed, err := a.resumeAtFinish(ctx, stream, tr, branch)
 		if resumed && err == nil {
-			turnStart, pendingWork, guards, outputRepairs, wrapped, lastNoted = iterCount, false, loopGuards{}, 0, false, false
+			turnStart, pendingWork, guards, outputRepairs, wrapped = iterCount, false, loopGuards{}, 0, false
 		}
 		return resumed, err
 	}
@@ -1602,7 +1615,7 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 			return err
 		}
 		if interrupted {
-			turnStart, pendingWork, guards, wrapped, lastNoted = iterCount, false, loopGuards{}, false, false
+			turnStart, pendingWork, guards, wrapped = iterCount, false, loopGuards{}, false
 		}
 
 		// Flatten the branch to get current message history.
@@ -1649,25 +1662,22 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 		// response) clears pendingWork and does NOT emit it. The loop guards
 		// trip only after a turn's tool results are recorded, so they also
 		// leave work pending.
+		if resumeAtWrapUp {
+			// The run continues a batch asked at the wrap-up step: its
+			// first call, which returns that batch, is the step again, and
+			// the limit comes right after it.
+			resumeAtWrapUp = false
+			if resolved.maxIter > 0 {
+				turnStart, pendingWork, wrapped = iterCount-(resolved.maxIter-1), true, true
+			}
+		}
 		limitErr := guards.tripped
 		// lastStep is the wrap-up step: the last call of a user turn with
-		// work pending, when Config.WrapUpLastStep asks for one.
+		// work pending, when Config.WrapUpLastStep asks for one. Its note
+		// is sent with the call (see wrapUpStep), so it also stands for a
+		// wrap-up note due at the same step.
 		lastStep := a.cfg.WrapUpLastStep && pendingWork && limitErr == nil && lastStepDue(iterCount-turnStart, resolved.maxIter)
-		if lastStep && !lastNoted {
-			// The step's note joins the branch at this safe point, and the
-			// turn is prepared again so the next call carries it. It
-			// stands for a wrap-up note due at the same step.
-			wrapped, lastNoted = true, true
-			if err := a.endContinuation(ctx, tr, branch, &cont); err != nil {
-				return err
-			}
-			note := lastStepNote(a.cfg.WrapUpPrompt, iterCount-turnStart, resolved.maxIter, out, wrapUpToolNames(active, a.cfg.WrapUpTools))
-			if err := a.injectWrapUp(ctx, stream, tr, branch, iterCount-turnStart, resolved.maxIter, note); err != nil {
-				return err
-			}
-			continue
-		}
-		if !wrapped && pendingWork && limitErr == nil && wrapUpDue(a.cfg.WrapUpAt, iterCount-turnStart, resolved.maxIter) {
+		if !lastStep && !wrapped && pendingWork && limitErr == nil && wrapUpDue(a.cfg.WrapUpAt, iterCount-turnStart, resolved.maxIter) {
 			// The note joins the branch at this safe point, and the turn
 			// is prepared again so the next call carries it.
 			wrapped = true
@@ -1734,11 +1744,14 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 		}
 		choice := a.toolChoice(resolved, forcedSpent)
 		offered := active.toolDefs
+		var stepTools []string
 		if lastStep {
-			active, offered, choice = a.wrapUpStep(ctx, active, out, choice)
+			active, offered, choice, stepTools = a.wrapUpStep(ctx, active, out, choice, iterCount-turnStart, resolved.maxIter)
 		}
-		// A tool call made at the wrap-up step knows it (AtWrapUpStep).
-		scoped = withWrapUpStep(scoped, lastStep)
+		// The model call and the tool calls of the wrap-up step know it
+		// (AtWrapUpStep), and which tools it offers (WrapUpStepTools).
+		callCtx := withWrapUpStep(ctx, lastStep, stepTools)
+		scoped = withWrapUpStep(scoped, lastStep, stepTools)
 		toolDefs, opts, err := toolChoiceRequest(active.provider, choice, offered)
 		if err != nil {
 			return err
@@ -1750,7 +1763,7 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 		stepName := fmt.Sprintf("llm-%s-%d", branch, iterCount)
 		// The call runs under its own cancel, so SubmitInterruptReplace can
 		// stop it without ending the run.
-		turnCtx, cancelTurn := context.WithCancelCause(ctx)
+		turnCtx, cancelTurn := context.WithCancelCause(callCtx)
 		stream.inbox.beginTurn(cancelTurn)
 		var (
 			msg    *types.AssistantMessage
@@ -2004,6 +2017,9 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 		// with its result.
 		if id := a.stopToolCall(toolCalls, results, out); id != "" {
 			stream.stopToolCallID = id
+			if lastStep {
+				answeredAtWrapUp()
+			}
 			return nil
 		}
 		// A failed delegation may move this agent to another model before

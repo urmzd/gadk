@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -147,6 +148,19 @@ type Parked struct {
 	// Answers are the answers the pending batch already has, by tool call
 	// id: earlier questions about the same message.
 	Answers map[string]event.Answer `json:"answers,omitempty"`
+	// WrapUp is set when the model asked for the pending batch at the
+	// turn's wrap-up step (WithWrapUp). A continuation runs the batch at
+	// that step again: only the tools it offered run, AtWrapUpStep holds
+	// in their context, and the turn reaches its step limit after the
+	// batch. Nil for a batch asked at any other step.
+	WrapUp *WrapUpPark `json:"wrap_up,omitempty"`
+}
+
+// WrapUpPark is the wrap-up step a parked batch was asked at.
+type WrapUpPark struct {
+	// Tools are the names of the tools the step offered. A call to any
+	// other tool in the batch puts no question to a person and never runs.
+	Tools []string `json:"tools,omitempty"`
 }
 
 // Wait is one thing a parked batch waits on: a question, and where its
@@ -455,6 +469,8 @@ type parker struct {
 	waits   []Wait
 	pending *sdktypes.AssistantMessage
 	batch   map[string]bool
+	// wrapUp is the wrap-up step the pending batch was asked at, if any.
+	wrapUp *WrapUpPark
 }
 
 func (p *parker) hooks() sdkagent.Hooks {
@@ -485,19 +501,27 @@ func (p *parker) hooks() sdkagent.Hooks {
 // afterModel looks at a message the model just sent, before any of its tool
 // calls run. Every call that needs a person or awaits a result and has no
 // answer is a wait, and any wait parks the whole batch, once, on all of them.
+//
+// At the wrap-up step only the tools the step offers can run, so a call to
+// any other tool waits on nothing: no person is asked to approve a call
+// that would never run, and nothing it awaits starts.
 func (p *parker) afterModel(ctx context.Context, msg sdktypes.AssistantMessage) {
 	if !p.enabled {
 		return
 	}
-	var calls []sdktypes.ToolCallPart
+	offered, atWrapUp := sdkagent.WrapUpStepTools(ctx)
+	var calls, runnable []sdktypes.ToolCallPart
 	for _, part := range msg.Parts {
 		if tc, ok := part.(sdktypes.ToolCallPart); ok {
 			calls = append(calls, tc)
+			if !atWrapUp || slices.Contains(offered, tc.Name) {
+				runnable = append(runnable, tc)
+			}
 		}
 	}
 	waits := p.holdWait(ctx, calls)
 	if len(waits) == 0 {
-		waits = p.callWaits(calls)
+		waits = p.callWaits(runnable)
 	}
 	if len(waits) == 0 {
 		return
@@ -514,6 +538,9 @@ func (p *parker) afterModel(ctx context.Context, msg sdktypes.AssistantMessage) 
 	p.parking, p.waits, p.batch = true, waits, batch
 	pending := msg
 	p.pending = &pending
+	if atWrapUp {
+		p.wrapUp = &WrapUpPark{Tools: offered}
+	}
 }
 
 // holdWait is the wait a host's hold puts on a batch: the oldest hold its
@@ -831,6 +858,9 @@ func (p *parker) parked(branch []sdktypes.Message, base int, whole bool) (*Parke
 		for k, v := range p.answers {
 			out.Answers[k] = v
 		}
+	}
+	if p.wrapUp != nil {
+		out.WrapUp = &WrapUpPark{Tools: slices.Clone(p.wrapUp.Tools)}
 	}
 	return out, nil
 }

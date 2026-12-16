@@ -525,6 +525,30 @@ text (it is empty, or reasoning alone), when it does not match the spec's
 `Output` schema in the SDK's tool or prompt output mode, or when the output
 limit cuts it short before it answers.
 
+`native.WithWrapUp(prompt, tools...)` makes the last step of a turn with
+work pending a wrap-up step. The forced call withholds every tool, so a tool
+that must run for the turn to count, such as one that submits a review, can
+no longer be called there. At the wrap-up step it still can:
+
+1. A wrap-up note goes with the step's call only, as the forced call's
+   instruction does, so compaction cannot drop it. It says the step is the
+   last, gives `prompt` (the SDK's `DefaultWrapUpPrompt` when empty), and
+   names the tools the step offers.
+2. The step offers only the named tools that the turn has. With none of
+   them it offers no tools, so the model answers. A call to a withheld
+   tool never runs and asks no person.
+3. A turn that ends at the step, with a text answer, `final_answer` or a
+   stop tool, has `Forced` set. A tool call runs with
+   `native.AtWrapUpStep(ctx)` true, and the turn then reaches its limit,
+   where `WithForceFinal` asks for the answer.
+
+The step is one of the turn's `MaxSteps`, not one more, so `MaxSteps: 1`
+has no wrap-up step. A batch at the step that parks records it in
+`Parked.WrapUp`. The continuation runs that batch at the step again, with
+the tools the step offered then, and the turn reaches its limit after it.
+A spec with `FailAtStepLimit` gets no wrap-up step. Without the option the
+last step offers every tool.
+
 A forced answer may describe unfinished work, so it is marked everywhere it
 goes:
 

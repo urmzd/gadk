@@ -350,7 +350,11 @@ type Runner struct {
 	// forceFinal and forcePrompt are WithForceFinal's.
 	forceFinal  bool
 	forcePrompt string
-	logger      *slog.Logger
+	// wrapUp, wrapUpPrompt and wrapUpTools are WithWrapUp's.
+	wrapUp       bool
+	wrapUpPrompt string
+	wrapUpTools  []string
+	logger       *slog.Logger
 	// compaction is the history budget; its zero value never compacts.
 	compaction Compaction
 	// toolArgs scrubs tool arguments before events carry them; nil
@@ -415,7 +419,12 @@ type config struct {
 	// forcePrompt as the instruction; see WithForceFinal.
 	forceFinal  bool
 	forcePrompt string
-	logger      *slog.Logger
+	// wrapUp makes a turn's last step a wrap-up step that offers only
+	// wrapUpTools, with wrapUpPrompt as the instruction; see WithWrapUp.
+	wrapUp       bool
+	wrapUpPrompt string
+	wrapUpTools  []string
+	logger       *slog.Logger
 	// compaction and promptCache are the context policy; see context.go.
 	compaction  Compaction
 	promptCache string
@@ -563,6 +572,38 @@ func WithForceFinal(prompt string) Option {
 	return func(c *config) { c.forceFinal, c.forcePrompt = true, prompt }
 }
 
+// WithWrapUp makes the last step of a turn that still has work pending a
+// wrap-up step, where WithForceFinal alone would let the turn reach its
+// limit with every tool withheld. The model is told, with that call only,
+// that the step is its last, with prompt as the instruction (empty sends
+// humagen's DefaultWrapUpPrompt), and is offered only the tools named that
+// the turn has. With none of them it is offered no tools, so it answers. A
+// tool such as one that submits a review can then still be called before
+// the limit. The step is one of the turn's steps, not one more, so a spec
+// with MaxSteps 1 has none: its only step is its first.
+//
+// A turn that ends at the step, with a text answer or a stop, has
+// Result.Forced set, as a forced answer does: the work may be unfinished.
+// A tool call made at the step runs, and AtWrapUpStep reports true in its
+// context, so a tool can mark or limit what it does with unfinished work.
+// A call to a tool the step withholds never runs and asks no person. The
+// turn then reaches its limit, where WithForceFinal, when set, asks for
+// the answer. A batch at the step that parks records it (Parked.WrapUp),
+// and its continuation runs the batch at the step again, with the tools it
+// offered then. A spec with FailAtStepLimit gets no wrap-up step. Without
+// this option a turn's last step offers every tool, as before.
+func WithWrapUp(prompt string, tools ...string) Option {
+	return func(c *config) {
+		c.wrapUp, c.wrapUpPrompt, c.wrapUpTools = true, prompt, slices.Clone(tools)
+	}
+}
+
+// AtWrapUpStep reports whether ctx is the context of a model call or a tool
+// call made at a turn's wrap-up step (see WithWrapUp).
+func AtWrapUpStep(ctx context.Context) bool {
+	return sdkagent.AtWrapUpStep(ctx)
+}
+
 // WithLogger sets the logger. Default is slog.Default().
 func WithLogger(l *slog.Logger) Option {
 	return func(c *config) {
@@ -597,22 +638,25 @@ func New(rev Revision, opts ...Option) (*Runner, error) {
 	}
 
 	return &Runner{
-		rev:         rev,
-		recorded:    cfg.recorded,
-		provider:    provider,
-		models:      models,
-		tools:       tools,
-		unavailable: unavailable,
-		retriever:   cfg.retriever,
-		files:       cfg.files,
-		maxIter:     stepLimit(rev, cfg.maxIter),
-		forceFinal:  cfg.forceFinal,
-		forcePrompt: cfg.forcePrompt,
-		logger:      cfg.logger,
-		compaction:  cfg.compaction,
-		toolArgs:    cfg.toolArgs,
-		schema:      schema,
-		tracing:     cfg.tracing,
+		rev:          rev,
+		recorded:     cfg.recorded,
+		provider:     provider,
+		models:       models,
+		tools:        tools,
+		unavailable:  unavailable,
+		retriever:    cfg.retriever,
+		files:        cfg.files,
+		maxIter:      stepLimit(rev, cfg.maxIter),
+		forceFinal:   cfg.forceFinal,
+		forcePrompt:  cfg.forcePrompt,
+		wrapUp:       cfg.wrapUp,
+		wrapUpPrompt: cfg.wrapUpPrompt,
+		wrapUpTools:  cfg.wrapUpTools,
+		logger:       cfg.logger,
+		compaction:   cfg.compaction,
+		toolArgs:     cfg.toolArgs,
+		schema:       schema,
+		tracing:      cfg.tracing,
 	}, nil
 }
 
@@ -952,6 +996,21 @@ func (r *Runner) Run(ctx context.Context, t Turn, emit func(context.Context, eve
 		agentCfg.OnMaxIter = sdkagent.MaxIterForceFinal
 		agentCfg.ForceFinalPrompt = r.forcePrompt
 		agentCfg.ForceFinalLimits = []error{sdktypes.ErrMaxIterations}
+	}
+	if r.wrapUp && !r.rev.Spec.FailAtStepLimit {
+		// A spec that fails at its limit fails there: a wrap-up step would
+		// ask it for an answer it was not to give unfinished.
+		agentCfg.WrapUpLastStep = true
+		agentCfg.WrapUpPrompt = r.wrapUpPrompt
+		agentCfg.WrapUpTools = r.wrapUpTools
+	}
+	if t.Resume != nil && t.Resume.WrapUp != nil {
+		// The batch was asked at the wrap-up step, so it runs at that step
+		// again, with the tools the step offered then, whatever this
+		// runner's options say now: a tool the step withheld never runs.
+		agentCfg.WrapUpLastStep = true
+		agentCfg.WrapUpTools = slices.Clone(t.Resume.WrapUp.Tools)
+		agentCfg.WrapUpResume = true
 	}
 	if t.Budget != nil {
 		b := t.Budget

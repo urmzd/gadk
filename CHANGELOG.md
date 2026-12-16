@@ -1,5 +1,19 @@
 # Changelog
 
+<!-- sr:release 0.84.1 -->
+## 0.84.1 (2026-12-16)
+
+### Bug Fixes
+
+- **runtime**: keep a forced answer marked in Sandbox.Turn's result (#288) ([bb8838b](https://github.com/urmzd/humagen-sdk/commit/bb8838b8b4477ede545df837d05adc6dd2ff74b0))
+
+### Misc
+
+- use anyshot and anycontext, the new tool names (#286) ([4623e0c](https://github.com/urmzd/humagen-sdk/commit/4623e0c6d88270f461a2f41f9f76d887634a8381))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.84.0...v0.84.1)
+
+
 <!-- sr:release 0.84.0 -->
 ## 0.84.0 (2026-12-16)
 

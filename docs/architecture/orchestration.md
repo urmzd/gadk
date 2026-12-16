@@ -549,6 +549,24 @@ the tools the step offered then, and the turn reaches its limit after it.
 A spec with `FailAtStepLimit` gets no wrap-up step. Without the option the
 last step offers every tool.
 
+`native.WithToolPolicy(policy, tools...)` has each step offer only the
+tools `policy` selects from the turn's tools, for an agent with more tool
+definitions than a request should carry. `selector.DeferredTools` offers a
+few pinned tools and `tool_search`, and a tool the search finds is offered
+from the next step on. `tools` are the policy's own, such as
+`DeferredTools.Tool()`, registered beside the grants:
+
+1. Selecting is disclosure, not permission. A call to a tool the step did
+   not offer fails with the agent loop's `tool not found` and asks no
+   person. An offered tool still passes the spec's approvals and every gate.
+2. A policy tool is not a grant. One with a granted tool's name fails
+   `native.New` with `ErrInvalid`, and `native.ResolveTools` lists none.
+3. A runner is built per turn, so the policy's state lasts one turn. A
+   continuation offers the tools its parked batch calls, which that batch's
+   step offered, so an approved call to a found tool still runs.
+4. The wrap-up step offers the named tools the policy selected, so a policy
+   should always select a tool the wrap-up step must offer.
+
 A forced answer may describe unfinished work, so it is marked everywhere it
 goes:
 

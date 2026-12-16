@@ -366,6 +366,9 @@ type Runner struct {
 	// nil is free text.
 	schema  *sdktypes.ParameterSchema
 	tracing *sdkotel.Config
+	// toolPolicy picks the tools each step offers; nil offers every tool.
+	// See WithToolPolicy.
+	toolPolicy sdkagent.ToolPolicy
 }
 
 // UnavailableTool is a tool the revision grants that this process could not
@@ -432,6 +435,9 @@ type config struct {
 	toolArgs    ToolArguments
 	strictTools bool
 	tracing     *sdkotel.Config
+	// toolPolicy and policyTools are WithToolPolicy's.
+	toolPolicy  sdkagent.ToolPolicy
+	policyTools []sdktypes.Tool
 }
 
 // WithTracing instruments native turns, including their provider and tools,
@@ -604,6 +610,39 @@ func AtWrapUpStep(ctx context.Context) bool {
 	return sdkagent.AtWrapUpStep(ctx)
 }
 
+// WithToolPolicy has each step of a turn offer the model only the tools
+// policy selects from the turn's tools (humagen's agent.ToolPolicy), such
+// as selector.DeferredTools, which offers a few pinned tools and a search
+// tool that finds the rest when they are needed. tools are the policy's
+// own tools, such as DeferredTools.Tool(): the runner registers them beside
+// the tools the revision grants, and the policy decides when they are
+// offered.
+//
+//   - Selecting is disclosure, not permission. A call to a tool the step
+//     did not offer fails and puts no question to a person, and a tool the
+//     step offers still passes the spec's approvals and every gate.
+//   - A policy tool is not a grant: ResolveTools does not list it, and New
+//     fails when one has the name of a tool the revision is granted or of
+//     another policy tool.
+//   - The sub-agents a turn starts in humagen's agent loop inherit the
+//     policy, as they inherit its other settings.
+//   - The policy keeps whatever state it keeps for the runner's life, and
+//     orchestration/runtime builds a runner per turn. A continuation of a
+//     parked turn therefore starts with a policy that knows nothing of the
+//     turn that parked; its parked batch was offered when it was asked, so
+//     the continuation offers the tools that batch calls, whatever the
+//     policy selects.
+//   - A second WithToolPolicy replaces the first; a nil policy offers
+//     every tool, as a runner without this option does.
+func WithToolPolicy(policy sdkagent.ToolPolicy, tools ...sdktypes.Tool) Option {
+	return func(c *config) {
+		c.toolPolicy, c.policyTools = policy, slices.Clone(tools)
+		if policy == nil {
+			c.policyTools = nil
+		}
+	}
+}
+
 // WithLogger sets the logger. Default is slog.Default().
 func WithLogger(l *slog.Logger) Option {
 	return func(c *config) {
@@ -636,6 +675,9 @@ func New(rev Revision, opts ...Option) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := cfg.registerPolicyTools(rev, tools); err != nil {
+		return nil, err
+	}
 
 	return &Runner{
 		rev:          rev,
@@ -657,7 +699,26 @@ func New(rev Revision, opts ...Option) (*Runner, error) {
 		toolArgs:     cfg.toolArgs,
 		schema:       schema,
 		tracing:      cfg.tracing,
+		toolPolicy:   cfg.toolPolicy,
 	}, nil
+}
+
+// registerPolicyTools adds WithToolPolicy's tools to the registry the
+// revision's grants resolved to. A policy tool never takes a granted tool's
+// name: the model would call one thinking it the other.
+func (cfg *config) registerPolicyTools(rev Revision, tools *sdktypes.ToolRegistry) error {
+	for _, t := range cfg.policyTools {
+		if t == nil {
+			return fmt.Errorf("%w: agent %q version %s: a tool policy's tool is nil", ErrInvalid, rev.Spec.Name, rev.Version)
+		}
+		name := t.Definition().Name
+		if _, taken := tools.Get(name); taken {
+			return fmt.Errorf("%w: agent %q version %s: the tool policy's %q has the name of a granted tool or of another policy tool",
+				ErrInvalid, rev.Spec.Name, rev.Version, name)
+		}
+		tools.Register(t)
+	}
+	return nil
 }
 
 // stepLimit is the iteration limit a turn of rev runs with: the spec's own
@@ -987,6 +1048,9 @@ func (r *Runner) Run(ctx context.Context, t Turn, emit func(context.Context, eve
 	}
 	if scoped != nil {
 		agentCfg.Hooks = append(agentCfg.Hooks, scoped.hooks())
+	}
+	if r.toolPolicy != nil {
+		agentCfg.ToolPolicy = offeringPending(r.toolPolicy, r.rev.Spec.Name, pending)
 	}
 	if r.forceFinal && !r.rev.Spec.FailAtStepLimit {
 		// The iteration limit only. After the tool error limit or repeated

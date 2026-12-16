@@ -1,5 +1,19 @@
 # Changelog
 
+<!-- sr:release 0.85.0 -->
+## 0.85.0 (2026-12-16)
+
+### Features
+
+- **runtime**: let a host add native options per request (#289) ([5343bdf](https://github.com/urmzd/humagen-sdk/commit/5343bdfb3ab572fb3bd94bce95d8e921822de507))
+
+### Bug Fixes
+
+- **sandbox**: leave nothing behind when a docker start is cancelled (#290) ([a0ca6f6](https://github.com/urmzd/humagen-sdk/commit/a0ca6f6e0e169262e4ec14615f106fde400cff9b))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.84.1...v0.85.0)
+
+
 <!-- sr:release 0.84.1 -->
 ## 0.84.1 (2026-12-16)
 

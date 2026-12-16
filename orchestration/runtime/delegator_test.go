@@ -116,6 +116,33 @@ func TestDelegationIsASubTaskByDefault(t *testing.T) {
 	}
 }
 
+// Options a host chooses per request reach the run's turn, not the
+// sub-task it delegates to: that request copies the parent's tenant,
+// origin and files and carries the parent model's words, so it would read
+// as the parent's.
+func TestRequestAgentOptionsSkipADelegatedSubTask(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	s, lead := delegating(t, runtime.WithRequestAgentOptions(func(req runtime.Request) []native.Option {
+		mu.Lock()
+		defer mu.Unlock()
+		asked = append(asked, req.Definition.Name)
+		return nil
+	}))
+	out, chunks, err := runLead(t, s, lead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Text != "The helper finished." || toolResult(t, chunks).Result != "Three tests fail." {
+		t.Fatalf("answer %q, tool result %+v", out.Text, toolResult(t, chunks))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) != 1 || asked[0] != "lead" {
+		t.Fatalf("the host was asked for %v, want the lead's turn alone", asked)
+	}
+}
+
 // A Delegator takes the delegation over for a turn that is a run: it is told
 // who asked, of whom and what, its answer is what the model reads, and what it
 // reports lands on the parent's stream.

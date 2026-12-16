@@ -103,9 +103,9 @@ const (
 	socketBytes = 1 << 20
 	// cleanupTimeout bounds the restart after a timed-out command.
 	cleanupTimeout = 30 * time.Second
-	// createTimeout bounds one command that creates a volume or a
-	// container once its caller has given up (see creating).
-	createTimeout = 5 * time.Minute
+	// createGrace bounds how long one command that creates a volume or a
+	// container goes on after its caller has given up (see creating).
+	createGrace = 5 * time.Minute
 	// deathGrace is how long the daemon has to report the end of a
 	// container whose command the runtime lost (lostCommand): the
 	// command's exit reaches the CLI before the container's reaches the
@@ -174,6 +174,8 @@ type Driver struct {
 	workRoot string
 	idle     []string
 	env      []string // the CLI's own environment
+	// grace replaces createGrace; tests only.
+	grace time.Duration
 }
 
 var _ isolate.Driver = (*Driver)(nil)
@@ -373,20 +375,47 @@ func (i *instance) started(ctx context.Context, err error) (isolate.Instance, er
 // creating returns the context of one command that creates a volume or a
 // container. A cancelled context kills the docker CLI on this side only:
 // the daemon may still create what it was asked for after the cleanup has
-// run, and then nothing removes it. So the command runs to its end, bounded
-// by createTimeout, and a caller that gave up is told before the next one.
-func creating(ctx context.Context) (context.Context, context.CancelFunc, error) {
+// run, and then nothing removes it. So the command outlives its caller:
+// while ctx lives the command runs as it would under ctx, however long it
+// takes, and once ctx is done, cancelled or past its deadline, it has
+// createGrace more to finish. A caller that gave up is told before the next
+// command.
+//
+// The grace is a bound, not a promise: a command it ends can leave the
+// daemon to finish late, as before. The cleanup still removes everything by
+// the names recorded before each command, so only what the daemon creates
+// after the cleanup ran is left.
+func (d *Driver) creating(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	if ctx.Err() != nil {
 		return nil, nil, fmt.Errorf("%w: docker: %w", isolate.ErrStart, context.Cause(ctx))
 	}
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createTimeout)
-	return cctx, cancel, nil
+	grace := d.grace
+	if grace <= 0 {
+		grace = createGrace
+	}
+	cctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var mu sync.Mutex
+	var timer *time.Timer
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		timer = time.AfterFunc(grace, cancel)
+	})
+	return cctx, func() {
+		stop()
+		mu.Lock()
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}, nil
 }
 
 // create runs args, a docker command that creates something, under
 // creating, with stdin as the CLI's standard input.
 func (d *Driver) create(ctx context.Context, stdin io.Reader, args ...string) error {
-	cctx, cancel, err := creating(ctx)
+	cctx, cancel, err := d.creating(ctx)
 	if err != nil {
 		return err
 	}

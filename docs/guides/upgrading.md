@@ -135,8 +135,9 @@ What changes for callers of `orchestration/turn/native`:
 
 | Change | Effect |
 | --- | --- |
-| `native.WithToolPolicy(policy, tools...)` is new | Additive. Without it nothing changes. With it each step offers the model only the tools `policy` selects (`agent.ToolPolicy`), such as `selector.DeferredTools`, and `tools` (such as `DeferredTools.Tool()`) are registered beside the grants. A policy tool with a granted tool's name fails `New` with `ErrInvalid`, and `ResolveTools` does not list policy tools. A continuation offers the tools its parked batch calls, whatever the policy selects. |
-| A call to a tool the model call did not offer puts no question to a person | Before, the parker asked about any gated call in the batch, offered or not. Without a tool policy every call is offered, so nothing changes; at the wrap-up step the parker already skipped withheld calls. The call still fails with the agent loop's `tool not found`. |
+| `native.WithToolPolicy(policy, tools...)` is new | Additive. Without it nothing changes. With it each step offers the model only the tools `policy` selects (`agent.ToolPolicy`), such as `selector.DeferredTools`, and `tools` (such as `DeferredTools.Tool()`) are registered beside the grants. A policy tool with a granted tool's name fails `New` with `ErrInvalid`, and `ResolveTools` does not list policy tools. A continuation offers again what the parked call offered. |
+| `native.Parked.Offered` is new | Additive and left out of the JSON when nil. A batch that parks records the tools its model call offered when that was fewer than every tool, and the continuation offers them again. A record written before reads as one whose call offered every tool. |
+| A call to a tool the model call did not offer puts no question to a person, and a host's hold does not wait on a batch with no other call | Before, the parker asked about any gated call in the batch, offered or not, and held any batch. Without a tool policy every call is offered, so nothing changes; at the wrap-up step the parker already skipped withheld calls, and now a hold over only withheld calls asks no one. The call still fails with the agent loop's `tool not found`. |
 
 ## A wrap-up step before the step limit
 

@@ -2,8 +2,10 @@ package native_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/urmzd/humagen-sdk/agent/agenttest"
@@ -108,8 +110,14 @@ func TestACallToAToolThePolicyHidesFailsAndAsksNoOne(t *testing.T) {
 		t.Errorf("deploy ran %d times", f.deploy.CallCount())
 	}
 	calls := f.model.Requests()
-	if len(calls) != 2 || messagesContain(calls[1].Messages, "notes") {
-		t.Errorf("the model was called %d times, or the failed call named a hidden tool", len(calls))
+	if len(calls) != 2 {
+		t.Fatalf("the model was called %d times, want 2", len(calls))
+	}
+	if !messagesContain(calls[1].Messages, "tool not found: deploy") {
+		t.Errorf("the call did not fail with tool not found:\n%s", renderMessages(calls[1].Messages))
+	}
+	if messagesContain(calls[1].Messages, "notes") {
+		t.Error("the failed call named a hidden tool")
 	}
 }
 
@@ -128,6 +136,9 @@ func TestAContinuationRunsTheApprovedCallOfADiscoveredTool(t *testing.T) {
 	}
 	if w := res.Parked.Waits(); len(w) != 1 || w[0].CallID != "d1" {
 		t.Fatalf("the turn waits on %+v, want deploy's approval", w)
+	}
+	if got := res.Parked.Offered; !slices.Equal(got, []string{"deploy", "lookup", selector.ToolSearchName}) {
+		t.Errorf("Parked.Offered = %v, want what the parked call offered", got)
 	}
 	res = runTurn(t, f.runner(t), native.Turn{Text: "ship it", Park: true, Accounting: "r/a2", Resume: approve(res.Parked)})
 	if res.Parked != nil || f.deploy.CallCount() != 1 || res.Text != "Deployed." {
@@ -189,5 +200,141 @@ func TestWithoutAToolPolicyEveryToolIsOffered(t *testing.T) {
 				t.Errorf("the step offered %v, want every granted tool", got)
 			}
 		})
+	}
+}
+
+// resultOf is the tool result for call in msgs, as JSON.
+func resultOf(msgs []sdktypes.Message, call string) string {
+	for _, m := range msgs {
+		var parts []sdktypes.Part
+		switch v := m.(type) {
+		case sdktypes.SystemMessage:
+			for _, p := range v.Parts {
+				parts = append(parts, p)
+			}
+		case sdktypes.UserMessage:
+			for _, p := range v.Parts {
+				parts = append(parts, p)
+			}
+		}
+		for _, p := range parts {
+			if r, ok := p.(sdktypes.ToolResultPart); ok && r.CallID == call {
+				out, _ := json.Marshal(r)
+				return string(out)
+			}
+		}
+	}
+	return ""
+}
+
+// A parked batch's call to a tool the policy hid is not offered by the
+// continuation either, whether the tool needs approval or not: it fails
+// with tool not found, never runs, and no person is asked about it. The
+// offered call beside it runs once approved.
+func TestAParkedBatchsHiddenCallsStayHiddenOnTheContinuation(t *testing.T) {
+	t.Parallel()
+	for name, approvals := range map[string][]string{
+		"an ungated hidden call": {"lookup"},
+		"a gated hidden call":    {"lookup", "notes"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newPolicyFixture(approvals,
+				toolCalls(
+					sdktypes.ToolCallPart{ID: "l1", Name: "lookup", Arguments: map[string]any{}},
+					sdktypes.ToolCallPart{ID: "n1", Name: "notes", Arguments: map[string]any{}},
+				),
+				agenttest.TextResponse("Done."))
+			res := runTurn(t, f.runner(t), native.Turn{Text: "go", Park: true, Accounting: "r/a1"})
+			if res.Parked == nil {
+				t.Fatalf("the turn did not park on lookup's approval: %+v", res)
+			}
+			if w := res.Parked.Waits(); len(w) != 1 || w[0].CallID != "l1" {
+				t.Fatalf("the turn waits on %+v, want lookup's approval alone", w)
+			}
+			if got := res.Parked.Offered; !slices.Equal(got, []string{"lookup", selector.ToolSearchName}) {
+				t.Errorf("Parked.Offered = %v, want lookup and tool_search", got)
+			}
+			res = runTurn(t, f.runner(t), native.Turn{Text: "go", Park: true, Accounting: "r/a2", Resume: approve(res.Parked)})
+			if res.Parked != nil {
+				t.Fatalf("the continuation parked on %+v, a call that was never offered", res.Parked.Waits())
+			}
+			if f.lookup.CallCount() != 1 || f.notes.CallCount() != 0 {
+				t.Errorf("lookup ran %d times and notes %d, want 1 and 0", f.lookup.CallCount(), f.notes.CallCount())
+			}
+			calls := f.model.Requests()
+			last := calls[len(calls)-1]
+			if got := toolNamesOf(last); slices.Contains(got, "notes") {
+				t.Errorf("the continuation offered %v, with the hidden notes", got)
+			}
+			if got := resultOf(last.Messages, "n1"); !strings.Contains(got, "tool not found: notes") {
+				t.Errorf("the hidden call answered %q, want tool not found", got)
+			}
+		})
+	}
+}
+
+// A host's hold does not wait on a batch none of whose calls was offered:
+// the calls fail with tool not found and nobody is asked. A batch with an
+// offered call is held, and once the hold is approved only that call runs.
+func TestAHoldWaitsOnlyOnOfferedCalls(t *testing.T) {
+	t.Parallel()
+	holds := func(context.Context) []native.Hold {
+		return []native.Hold{{ID: "h1", Topic: "budget", Prompt: "Grant more?"}}
+	}
+	hidden := newPolicyFixture(nil,
+		toolCalls(
+			sdktypes.ToolCallPart{ID: "n1", Name: "notes", Arguments: map[string]any{}},
+			sdktypes.ToolCallPart{ID: "d1", Name: "deploy", Arguments: map[string]any{}},
+		),
+		agenttest.TextResponse("Neither tool is mine."))
+	res := runTurn(t, hidden.runner(t), native.Turn{Text: "go", Park: true, Holds: holds, Accounting: "r/a1"})
+	if res.Parked != nil {
+		t.Fatalf("the turn parked on %+v over calls that were never offered", res.Parked.Question)
+	}
+	if hidden.notes.CallCount() != 0 || hidden.deploy.CallCount() != 0 {
+		t.Errorf("notes ran %d times and deploy %d", hidden.notes.CallCount(), hidden.deploy.CallCount())
+	}
+	calls := hidden.model.Requests()
+	if got := resultOf(calls[len(calls)-1].Messages, "d1"); !strings.Contains(got, "tool not found: deploy") {
+		t.Errorf("the hidden call answered %q, want tool not found", got)
+	}
+
+	mixed := newPolicyFixture(nil,
+		toolCalls(
+			sdktypes.ToolCallPart{ID: "l1", Name: "lookup", Arguments: map[string]any{}},
+			sdktypes.ToolCallPart{ID: "n1", Name: "notes", Arguments: map[string]any{}},
+		),
+		agenttest.TextResponse("Done."))
+	res = runTurn(t, mixed.runner(t), native.Turn{Text: "go", Park: true, Holds: holds, Accounting: "r/a1"})
+	if res.Parked == nil || res.Parked.Question.Kind != event.QuestionHold {
+		t.Fatalf("Result = %+v, want parked on the hold", res)
+	}
+	res = runTurn(t, mixed.runner(t), native.Turn{Text: "go", Park: true, Accounting: "r/a2", Resume: approve(res.Parked)})
+	if res.Parked != nil || mixed.lookup.CallCount() != 1 || mixed.notes.CallCount() != 0 {
+		t.Fatalf("Result = %+v with lookup run %d times and notes %d, want 1 and 0", res, mixed.lookup.CallCount(), mixed.notes.CallCount())
+	}
+}
+
+// The wrap-up step offers the named tools the policy selected: a pinned
+// one, and not a found tool it does not name nor a named tool the policy
+// hid.
+func TestTheWrapUpStepOffersTheNamedToolsThePolicySelected(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture(nil,
+		agenttest.ToolCallResponse("s1", selector.ToolSearchName, map[string]any{"query": "deploy production"}),
+		agenttest.ToolCallResponse("l1", "lookup", map[string]any{}),
+		agenttest.TextResponse("I looked it up at my step limit."))
+	f.rev.Spec.MaxSteps = 2
+	res := runTurn(t, f.runner(t, native.WithForceFinal(stopPrompt), native.WithWrapUp(wrapUpPrompt, "lookup", "notes")), native.Turn{Text: "ship it"})
+	calls := f.model.Requests()
+	if len(calls) != 3 {
+		t.Fatalf("the model was called %d times, want 2 steps and the forced answer", len(calls))
+	}
+	if got := toolNamesOf(calls[1]); !slices.Equal(got, []string{"lookup"}) {
+		t.Errorf("the wrap-up step offered %v, want the pinned lookup alone", got)
+	}
+	if f.lookup.CallCount() != 1 || !res.Forced {
+		t.Errorf("lookup ran %d times and Result = %+v, want it run at the step and the answer forced", f.lookup.CallCount(), res)
 	}
 }

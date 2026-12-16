@@ -619,19 +619,26 @@ func AtWrapUpStep(ctx context.Context) bool {
 // offered.
 //
 //   - Selecting is disclosure, not permission. A call to a tool the step
-//     did not offer fails and puts no question to a person, and a tool the
-//     step offers still passes the spec's approvals and every gate.
+//     did not offer fails with the agent loop's tool not found, puts no
+//     question to a person and holds nothing for the host. A tool the step
+//     offers still passes the spec's approvals and every gate.
 //   - A policy tool is not a grant: ResolveTools does not list it, and New
 //     fails when one has the name of a tool the revision is granted or of
 //     another policy tool.
 //   - The sub-agents a turn starts in humagen's agent loop inherit the
 //     policy, as they inherit its other settings.
-//   - The policy keeps whatever state it keeps for the runner's life, and
-//     orchestration/runtime builds a runner per turn. A continuation of a
-//     parked turn therefore starts with a policy that knows nothing of the
-//     turn that parked; its parked batch was offered when it was asked, so
-//     the continuation offers the tools that batch calls, whatever the
-//     policy selects.
+//   - A turn that parks records what its last model call offered
+//     (Parked.Offered), and its continuation offers those tools again,
+//     beside what the policy selects, for the rest of the turn. A call of
+//     the parked batch to a tool that was not offered is not offered then
+//     either: it fails, and no person is asked about it.
+//   - The runner keeps policy for its life and the policy keeps its own
+//     state. orchestration/runtime builds a runner per turn, so a policy
+//     built per request (runtime.WithRequestAgentOptions) keeps its state
+//     for one turn. A policy given in runtime.WithAgentOptions is one
+//     instance every runner shares: DeferredTools then keeps each
+//     conversation's discoveries apart by agent.RunScope, but nothing calls
+//     its Forget, so it holds up to its MaxScopes conversations.
 //   - A second WithToolPolicy replaces the first; a nil policy offers
 //     every tool, as a runner without this option does.
 func WithToolPolicy(policy sdkagent.ToolPolicy, tools ...sdktypes.Tool) Option {
@@ -1050,7 +1057,7 @@ func (r *Runner) Run(ctx context.Context, t Turn, emit func(context.Context, eve
 		agentCfg.Hooks = append(agentCfg.Hooks, scoped.hooks())
 	}
 	if r.toolPolicy != nil {
-		agentCfg.ToolPolicy = offeringPending(r.toolPolicy, r.rev.Spec.Name, pending)
+		agentCfg.ToolPolicy = offeringParked(r.toolPolicy, r.rev.Spec.Name, t.Resume, pending)
 	}
 	if r.forceFinal && !r.rev.Spec.FailAtStepLimit {
 		// The iteration limit only. After the tool error limit or repeated

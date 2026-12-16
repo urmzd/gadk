@@ -8,24 +8,30 @@ import (
 	sdktypes "github.com/urmzd/humagen-sdk/agent/types"
 )
 
-// offeringPending is policy for a turn whose agent is named agent, which
-// also offers the tools pending calls when the turn continues a parked one
-// (see WithToolPolicy). The parked batch asked only for tools its step
-// offered, because a call to any other puts no question to a person, so
-// offering them again lets the approved batch run under a policy that has
-// forgotten the turn that parked. A sub-agent's turns, and a turn that
-// continues nothing, get policy's selection as it is.
-func offeringPending(policy sdkagent.ToolPolicy, agent string, pending *sdktypes.AssistantMessage) sdkagent.ToolPolicy {
-	if pending == nil {
+// offeringParked is policy for a turn whose agent is named agent, which
+// also offers what the parked turn it continues offered (see
+// WithToolPolicy). A runner is built per turn, so the policy has forgotten
+// what the turn that parked found; its batch asked only for tools that
+// turn could call, and the continuation offers them again. resume.Offered
+// names what the parked call offered when it offered fewer than every
+// tool; without it every tool was offered, so the batch's own calls are.
+// A call of the batch to a tool the parked call did not offer is not
+// offered here either, and fails as it would have then. A sub-agent's
+// turns, and a turn that continues nothing, get policy's selection as it
+// is.
+func offeringParked(policy sdkagent.ToolPolicy, agent string, resume *Parked, pending *sdktypes.AssistantMessage) sdkagent.ToolPolicy {
+	if resume == nil || pending == nil {
 		return policy
 	}
-	var called []string
-	for _, part := range pending.Parts {
-		if tc, ok := part.(sdktypes.ToolCallPart); ok && !slices.Contains(called, tc.Name) {
-			called = append(called, tc.Name)
+	offered := slices.Clone(resume.Offered)
+	if offered == nil {
+		for _, part := range pending.Parts {
+			if tc, ok := part.(sdktypes.ToolCallPart); ok && !slices.Contains(offered, tc.Name) {
+				offered = append(offered, tc.Name)
+			}
 		}
 	}
-	if len(called) == 0 {
+	if len(offered) == 0 {
 		return policy
 	}
 	return sdkagent.ToolPolicyFunc(func(ctx context.Context, owner string, defs []sdktypes.ToolDef) ([]string, error) {
@@ -34,7 +40,7 @@ func offeringPending(policy sdkagent.ToolPolicy, agent string, pending *sdktypes
 			return names, err
 		}
 		for _, def := range defs {
-			if slices.Contains(called, def.Name) && !slices.Contains(names, def.Name) {
+			if slices.Contains(offered, def.Name) && !slices.Contains(names, def.Name) {
 				names = append(names, def.Name)
 			}
 		}

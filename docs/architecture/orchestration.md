@@ -557,13 +557,23 @@ from the next step on. `tools` are the policy's own, such as
 `DeferredTools.Tool()`, registered beside the grants:
 
 1. Selecting is disclosure, not permission. A call to a tool the step did
-   not offer fails with the agent loop's `tool not found` and asks no
-   person. An offered tool still passes the spec's approvals and every gate.
+   not offer fails with the agent loop's `tool not found`. It asks no
+   person, and a host's hold does not wait on it. An offered tool still
+   passes the spec's approvals and every gate.
 2. A policy tool is not a grant. One with a granted tool's name fails
    `native.New` with `ErrInvalid`, and `native.ResolveTools` lists none.
-3. A runner is built per turn, so the policy's state lasts one turn. A
-   continuation offers the tools its parked batch calls, which that batch's
-   step offered, so an approved call to a found tool still runs.
+3. A turn that parks records what its last model call offered in
+   `Parked.Offered` when that was fewer than every tool. Its continuation
+   offers those tools again, beside what the policy selects, for the rest
+   of the turn, so an approved call to a found tool still runs. A call of
+   the parked batch to a tool that was not offered stays unoffered: it
+   fails and no person is asked about it. A record without `Offered`
+   offered every tool, so the continuation offers the batch's calls.
+   A runner is built per turn. A policy built per request
+   (`runtime.WithRequestAgentOptions`) keeps its state for one turn. One
+   given in `runtime.WithAgentOptions` is shared by every runner, and
+   `DeferredTools` then holds up to `MaxScopes` conversations, because
+   nothing calls `Forget`.
 4. The wrap-up step offers the named tools the policy selected, so a policy
    should always select a tool the wrap-up step must offer.
 

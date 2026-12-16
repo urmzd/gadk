@@ -129,6 +129,16 @@ What changes for existing callers of the agent loop, `orchestration/runtime` and
 | `session_link` with `current`, or with the caller's own ID, fails with `session.ErrInvalid` and the text `a session cannot link to itself` | Before, `current` failed with `session: not found` and the own ID with a bare `session: invalid`. `session` stays required on `session_link`, because a session cannot link to itself. |
 | The Gemini adapter removes a `default_api:` prefix from a function call's name | Before, `default_api:github_workflow_status` reached the agent loop as is and failed with `tool not found`. The conversation keeps the call under the declared name. Only that exact prefix is removed, only by the Gemini adapter, and only when a name follows it. Gemini's function calling docs describe no prefix, and the Vertex AI reference allows letters, digits, `_`, `.` and `-` in a declared name, so the removal never changes a declared name. A dotted `default_api.` name is passed as sent. |
 
+## A wrap-up step before the step limit
+
+What changes for callers of the agent loop and `orchestration/turn/native`:
+
+| Change | Effect |
+| --- | --- |
+| `native.WithWrapUp(prompt, tools...)` is new | Additive. Without it nothing changes. With it the last step of a turn with work pending carries a wrap-up note and offers only the named tools the turn has, or no tools. A text answer at the step ends the turn with `Result.Forced` set. The step counts toward `MaxSteps`. A spec with `FailAtStepLimit` gets no wrap-up step. |
+| `agent.Config.WrapUpLastStep`, `agent.Config.WrapUpTools` and `agent.WithWrapUpLastStep(tools...)` are new | Additive. The zero values keep the last step as it was. Sub-agents do not inherit them. |
+| `agent.AtWrapUpStep(ctx)` and `native.AtWrapUpStep(ctx)` are new | Additive. They report true only in a tool call made at the wrap-up step. |
+
 ## A step limit per agent, and a forced final answer in flow
 
 What changes for existing callers of the agent loop, `orchestration/turn`, `orchestration/turn/native`, `orchestration/runtime`, `orchestration/message` and the Slack and GitHub connectors:

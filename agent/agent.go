@@ -198,6 +198,23 @@ type Config struct {
 	// WrapUpPrompt replaces the instruction in the wrap-up note. The note
 	// still states the turns that remain.
 	WrapUpPrompt string
+	// WrapUpLastStep makes the last model turn of a user turn a wrap-up
+	// step when work is still pending: a wrap-up note says it is the last
+	// step and names the tools it offers, and only the tools WrapUpTools
+	// names can be called in it. The model can then still finish with one
+	// of them, such as a tool that submits its result, instead of reaching
+	// the limit with every tool withheld. It has no effect without a
+	// MaxIter cap. A text answer given at the step ends the run and is
+	// reported as forced (EventStream.Forced), because the work may be
+	// unfinished. Tool calls made at the step run with AtWrapUpStep true
+	// in their context; the run then reaches its limit, where OnMaxIter
+	// decides. Sub-agents do not inherit it. See WithWrapUpLastStep.
+	WrapUpLastStep bool
+	// WrapUpTools are the tools the wrap-up step offers, by name. A name the
+	// turn has no tool for is skipped. With none left the step offers no
+	// tools, so the model must answer. The final_answer tool of a run in
+	// tool output mode is always offered.
+	WrapUpTools []string
 
 	// Dials are the agent's model-neutral generation intents, sent with every
 	// call and compiled for the model that serves it (see types.ResolveDials).
@@ -1495,13 +1512,17 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 		// forcedSpent records that the configured forced tool choice has
 		// been used, so it applies to one turn per run.
 		forcedSpent bool
-		// wrapped records that this user turn has had its wrap-up note.
-		wrapped bool
+		// wrapped records that this user turn has had its wrap-up note,
+		// and lastNoted that it has had the wrap-up step's note.
+		wrapped, lastNoted bool
+		// endedAtWrapUp records that the run ended with an answer given at
+		// the wrap-up step, a call iterCount already counts.
+		endedAtWrapUp bool
 	)
 	// The caller of a sub-agent learns how many turns it used.
 	defer func() {
 		stream.iterations = iterCount
-		if stream.forced {
+		if stream.forced && !endedAtWrapUp {
 			stream.iterations++
 		}
 	}()
@@ -1525,9 +1546,16 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 	finish := func() (bool, error) {
 		resumed, err := a.resumeAtFinish(ctx, stream, tr, branch)
 		if resumed && err == nil {
-			turnStart, pendingWork, guards, outputRepairs, wrapped = iterCount, false, loopGuards{}, 0, false
+			turnStart, pendingWork, guards, outputRepairs, wrapped, lastNoted = iterCount, false, loopGuards{}, 0, false, false
 		}
 		return resumed, err
+	}
+	// answeredAtWrapUp marks the run's answer as given at the wrap-up step.
+	// The tools were narrowed at the step limit, so the work may be
+	// unfinished, and the caller is told so as for a forced answer.
+	answeredAtWrapUp := func() {
+		endedAtWrapUp = true
+		stream.forced, stream.forcedReason = true, wrapUpForcedReason
 	}
 	// cont is the automatic continuation the next model call makes, if any.
 	var cont continuation
@@ -1574,7 +1602,7 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 			return err
 		}
 		if interrupted {
-			turnStart, pendingWork, guards, wrapped = iterCount, false, loopGuards{}, false
+			turnStart, pendingWork, guards, wrapped, lastNoted = iterCount, false, loopGuards{}, false, false
 		}
 
 		// Flatten the branch to get current message history.
@@ -1622,6 +1650,23 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 		// trip only after a turn's tool results are recorded, so they also
 		// leave work pending.
 		limitErr := guards.tripped
+		// lastStep is the wrap-up step: the last call of a user turn with
+		// work pending, when Config.WrapUpLastStep asks for one.
+		lastStep := a.cfg.WrapUpLastStep && pendingWork && limitErr == nil && lastStepDue(iterCount-turnStart, resolved.maxIter)
+		if lastStep && !lastNoted {
+			// The step's note joins the branch at this safe point, and the
+			// turn is prepared again so the next call carries it. It
+			// stands for a wrap-up note due at the same step.
+			wrapped, lastNoted = true, true
+			if err := a.endContinuation(ctx, tr, branch, &cont); err != nil {
+				return err
+			}
+			note := lastStepNote(a.cfg.WrapUpPrompt, iterCount-turnStart, resolved.maxIter, out, wrapUpToolNames(active, a.cfg.WrapUpTools))
+			if err := a.injectWrapUp(ctx, stream, tr, branch, iterCount-turnStart, resolved.maxIter, note); err != nil {
+				return err
+			}
+			continue
+		}
 		if !wrapped && pendingWork && limitErr == nil && wrapUpDue(a.cfg.WrapUpAt, iterCount-turnStart, resolved.maxIter) {
 			// The note joins the branch at this safe point, and the turn
 			// is prepared again so the next call carries it.
@@ -1629,7 +1674,7 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 			if err := a.endContinuation(ctx, tr, branch, &cont); err != nil {
 				return err
 			}
-			if err := a.injectWrapUp(ctx, stream, tr, branch, iterCount-turnStart, resolved.maxIter, out); err != nil {
+			if err := a.injectWrapUp(ctx, stream, tr, branch, iterCount-turnStart, resolved.maxIter, wrapUpNote(a.cfg.WrapUpPrompt, iterCount-turnStart, resolved.maxIter, out)); err != nil {
 				return err
 			}
 			continue
@@ -1688,7 +1733,13 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 			}
 		}
 		choice := a.toolChoice(resolved, forcedSpent)
-		toolDefs, opts, err := toolChoiceRequest(active.provider, choice, active.toolDefs)
+		offered := active.toolDefs
+		if lastStep {
+			active, offered, choice = a.wrapUpStep(ctx, active, out, choice)
+		}
+		// A tool call made at the wrap-up step knows it (AtWrapUpStep).
+		scoped = withWrapUpStep(scoped, lastStep)
+		toolDefs, opts, err := toolChoiceRequest(active.provider, choice, offered)
 		if err != nil {
 			return err
 		}
@@ -1799,6 +1850,9 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 				}
 				continue
 			}
+			if lastStep {
+				answeredAtWrapUp()
+			}
 			return nil
 		}
 
@@ -1832,6 +1886,9 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 						return err
 					}
 					continue
+				}
+				if lastStep {
+					answeredAtWrapUp()
 				}
 				return nil
 			}
@@ -1891,6 +1948,9 @@ func (a *Agent) run(ctx context.Context, stream *EventStream, input []types.Mess
 					return err
 				}
 				continue
+			}
+			if lastStep {
+				answeredAtWrapUp()
 			}
 			break
 		}

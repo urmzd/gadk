@@ -68,10 +68,10 @@ func wrapUpDue(wrapUpAt, used, maxIter int) bool {
 	return wrapUpAt > 0 && maxIter > 0 && wrapUpAt < maxIter && used >= wrapUpAt && used < maxIter
 }
 
-// injectWrapUp appends the wrap-up note at a safe point and reports it as an
+// injectWrapUp appends a wrap-up note at a safe point and reports it as an
 // InjectedDelta with Mode "wrap_up".
-func (a *Agent) injectWrapUp(ctx context.Context, stream *EventStream, tr *tree.Tree, branch types.BranchID, used, maxIter int, out runOutput) error {
-	node, err := a.appendNode(ctx, tr, branch, types.SystemMsg(types.Text(wrapUpNote(a.cfg.WrapUpPrompt, used, maxIter, out))))
+func (a *Agent) injectWrapUp(ctx context.Context, stream *EventStream, tr *tree.Tree, branch types.BranchID, used, maxIter int, note string) error {
+	node, err := a.appendNode(ctx, tr, branch, types.SystemMsg(types.Text(note)))
 	if err != nil {
 		return err
 	}
@@ -82,22 +82,33 @@ func (a *Agent) injectWrapUp(ctx context.Context, stream *EventStream, tr *tree.
 
 // wrapUpNote is the text of a wrap-up note.
 func wrapUpNote(prompt string, used, maxIter int, out runOutput) string {
+	var b strings.Builder
+	writeWrapUpHead(&b, prompt, used, maxIter)
+	writeWrapUpOutput(&b, out)
+	b.WriteString(" At the limit your tools are removed and you must answer with what you have.\n</wrap_up>")
+	return b.String()
+}
+
+// writeWrapUpHead opens a wrap-up note: the turns used and left, then the
+// instruction.
+func writeWrapUpHead(b *strings.Builder, prompt string, used, maxIter int) {
 	if prompt == "" {
 		prompt = DefaultWrapUpPrompt
 	}
 	left := maxIter - used
-	var b strings.Builder
 	b.WriteString("<wrap_up>\n")
-	fmt.Fprintf(&b, "You have used %d of %d iterations; %d remain%s. ", used, maxIter, left, plural(left, "", "s"))
+	fmt.Fprintf(b, "You have used %d of %d iterations; %d remain%s. ", used, maxIter, left, plural(left, "", "s"))
 	b.WriteString(prompt)
+}
+
+// writeWrapUpOutput says how a run with a response schema answers.
+func writeWrapUpOutput(b *strings.Builder, out runOutput) {
 	switch {
 	case out.tool():
-		fmt.Fprintf(&b, " Call %s with your result now.", FinalAnswerToolName)
+		fmt.Fprintf(b, " Call %s with your result now.", FinalAnswerToolName)
 	case out.schema != nil:
 		b.WriteString(" Reply now with your answer as JSON that matches the response schema.")
 	}
-	b.WriteString(" At the limit your tools are removed and you must answer with what you have.\n</wrap_up>")
-	return b.String()
 }
 
 // plural returns one when n is 1 and many otherwise.

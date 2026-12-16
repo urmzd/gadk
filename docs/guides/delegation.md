@@ -372,6 +372,8 @@ The parent model sees the same facts. A forced delegation result starts with a n
 
 `agent.Config.WrapUpAt` and `WithWrapUpAt` give the same note to any agent, a top-level one included.
 
+`agent.Config.WrapUpLastStep` and `WithWrapUpLastStep(tools...)` make the last turn before the cap a wrap-up step. A note says it is the last step and names its tools, and only the named tools can be called. A text answer at the step ends the run as forced. A tool called at the step sees `agent.AtWrapUpStep(ctx)` true. Sub-agents do not inherit it.
+
 ## Private scratch
 
 Each invocation of a child gets a fresh in-memory workspace. The child's workspace is that scratch layered over a read-only view of the parent's (`workspace.Layers`):

@@ -32,13 +32,7 @@ func (d *Driver) userOr(user string) string {
 func (d *Driver) startRemote(ctx context.Context, spec isolate.Spec) (isolate.Instance, error) {
 	id := d.newID()
 	inst := &instance{d: d, id: id, workload: namePrefix + id, remote: true}
-	if err := inst.start(ctx, spec, d.userOr(spec.User)); err != nil {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-		defer cancel()
-		_ = inst.destroy(cctx)
-		return nil, err
-	}
-	return inst, nil
+	return inst.started(ctx, inst.start(ctx, spec, d.userOr(spec.User)))
 }
 
 // createVolumes creates size-limited tmpfs volumes for work and person data
@@ -68,10 +62,12 @@ func (i *instance) createVolumes(ctx context.Context, resources isolate.Resource
 				"--opt", "o=nosuid,nodev,mode=0777,size="+strconv.FormatInt(v.limit, 10))
 		}
 		args = append(args, "--label", InstanceLabel+"="+i.id, name)
-		if _, err := i.d.cli(ctx, nil, args...); err != nil {
+		// Named before it is asked for, so the cleanup removes it even if
+		// the command fails after the daemon created it.
+		i.volumes = append(i.volumes, name)
+		if err := i.d.create(ctx, nil, args...); err != nil {
 			return nil, fmt.Errorf("%w: docker: %s volume: %w", isolate.ErrStart, v.name, err)
 		}
-		i.volumes = append(i.volumes, name)
 		mounts = append(mounts, "type=volume,source="+name+",target="+v.target+",volume-nocopy")
 	}
 	return mounts, nil

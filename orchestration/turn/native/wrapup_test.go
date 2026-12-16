@@ -353,6 +353,38 @@ func TestAHoldAtTheWrapUpStepContinuesAtTheStep(t *testing.T) {
 	}
 }
 
+// A host's hold does not park a wrap-up batch of only withheld calls:
+// nothing in it would run, so the turn goes on to its forced answer at the
+// limit instead of asking a person, whose denial would stop the run.
+func TestAHoldDoesNotParkAWrapUpBatchOfWithheldCalls(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	batches := 0
+	holds := func(context.Context) []native.Hold {
+		mu.Lock()
+		defer mu.Unlock()
+		batches++
+		if batches < 2 {
+			return nil
+		}
+		return []native.Hold{{ID: "h1", Topic: "budget", Prompt: "Grant more?"}}
+	}
+	f := newWrapUpParkFixture(t, nil,
+		toolCalls(sdktypes.ToolCallPart{ID: "l0", Name: "lookup", Arguments: map[string]any{}}),
+		toolCalls(sdktypes.ToolCallPart{ID: "l1", Name: "lookup", Arguments: map[string]any{}}),
+		agenttest.TextResponse("I stopped at my step limit."))
+	res := f.run(t, native.Turn{Text: "review", Park: true, Holds: holds, Accounting: "r/a1"})
+	if res.Parked != nil {
+		t.Fatalf("the turn parked on %+v, a hold over a batch where nothing would run", res.Parked.Question)
+	}
+	if n := f.lookup.CallCount(); n != 1 {
+		t.Errorf("lookup ran %d times, want once: the wrap-up step withheld the second call", n)
+	}
+	if !res.Forced || res.Text != "I stopped at my step limit." {
+		t.Errorf("Result = %+v, want the forced answer at the limit", res)
+	}
+}
+
 // A batch parked at any other step records no wrap-up step, and its
 // continuation runs with every tool, as before.
 func TestABatchParkedBeforeTheWrapUpStepRecordsNone(t *testing.T) {

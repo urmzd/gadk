@@ -504,7 +504,8 @@ func (p *parker) hooks() sdkagent.Hooks {
 //
 // At the wrap-up step only the tools the step offers can run, so a call to
 // any other tool waits on nothing: no person is asked to approve a call
-// that would never run, and nothing it awaits starts.
+// that would never run, nothing it awaits starts, and a batch of only such
+// calls is not held, since nothing in it would run.
 func (p *parker) afterModel(ctx context.Context, msg sdktypes.AssistantMessage) {
 	if !p.enabled {
 		return
@@ -519,7 +520,7 @@ func (p *parker) afterModel(ctx context.Context, msg sdktypes.AssistantMessage) 
 			}
 		}
 	}
-	waits := p.holdWait(ctx, calls)
+	waits := p.holdWait(ctx, runnable)
 	if len(waits) == 0 {
 		waits = p.callWaits(runnable)
 	}

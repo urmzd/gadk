@@ -562,13 +562,15 @@ from the next step on. `tools` are the policy's own, such as
    passes the spec's approvals and every gate.
 2. A policy tool is not a grant. One with a granted tool's name fails
    `native.New` with `ErrInvalid`, and `native.ResolveTools` lists none.
-3. A turn that parks records what its last model call offered in
-   `Parked.Offered` when that was fewer than every tool. Its continuation
-   offers those tools again, beside what the policy selects, for the rest
-   of the turn, so an approved call to a found tool still runs. A call of
-   the parked batch to a tool that was not offered stays unoffered: it
-   fails and no person is asked about it. A record without `Offered`
-   offered every tool, so the continuation offers the batch's calls.
+3. A turn under a policy that parks records what its last model call
+   offered in `Parked.Offered`, even when that was every tool it had. Its
+   continuation offers those tools again, beside what the policy selects,
+   for the rest of the turn, so an approved call to a found tool still
+   runs. A call of the parked batch to a tool that was not offered, one
+   granted since included, stays unoffered: it fails and no person is
+   asked about it. A record without `Offered` comes from a turn without a
+   policy that offered every tool, or from before the field, so the
+   continuation offers the batch's calls.
    A runner is built per turn. A policy built per request
    (`runtime.WithRequestAgentOptions`) keeps its state for one turn. One
    given in `runtime.WithAgentOptions` is shared by every runner, and

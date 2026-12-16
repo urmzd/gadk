@@ -338,3 +338,48 @@ func TestTheWrapUpStepOffersTheNamedToolsThePolicySelected(t *testing.T) {
 		t.Errorf("lookup ran %d times and Result = %+v, want it run at the step and the answer forced", f.lookup.CallCount(), res)
 	}
 }
+
+// A turn under a tool policy records what its parked call offered even
+// when that was every tool it had. A tool granted between the park and the
+// continuation was not offered then, so the parked batch's call to it is
+// not offered on the continuation either: it fails with tool not found and
+// never runs.
+func TestAToolGrantedAfterTheParkIsNotOfferedToItsBatch(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture([]string{"lookup"},
+		toolCalls(
+			sdktypes.ToolCallPart{ID: "l1", Name: "lookup", Arguments: map[string]any{}},
+			sdktypes.ToolCallPart{ID: "d1", Name: "deploy", Arguments: map[string]any{}},
+		),
+		agenttest.TextResponse("Done."))
+	build := func(tools ...string) *native.Runner {
+		rev := f.rev
+		rev.Spec.Tools = tools
+		// Every tool the agent has at the park is pinned, so the parked
+		// call offers them all.
+		deferred := selector.NewDeferredTools("lookup", "notes")
+		r, err := native.New(rev,
+			native.WithTools(native.StaticTools(f.lookup, f.deploy, f.notes)),
+			native.WithProvider(native.ProviderOffline, func(native.Spec) (sdktypes.Provider, error) { return f.model, nil }),
+			native.WithToolPolicy(deferred, deferred.Tool()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	res := runTurn(t, build("lookup", "notes"), native.Turn{Text: "go", Park: true, Accounting: "r/a1"})
+	if res.Parked == nil {
+		t.Fatalf("the turn did not park on lookup's approval: %+v", res)
+	}
+	if got := res.Parked.Offered; !slices.Equal(got, []string{"lookup", "notes", selector.ToolSearchName}) {
+		t.Errorf("Parked.Offered = %v, want every tool the parked call offered", got)
+	}
+	res = runTurn(t, build("lookup", "notes", "deploy"), native.Turn{Text: "go", Park: true, Accounting: "r/a2", Resume: approve(res.Parked)})
+	if res.Parked != nil || f.lookup.CallCount() != 1 || f.deploy.CallCount() != 0 {
+		t.Fatalf("Result = %+v with lookup run %d times and deploy %d, want 1 and 0", res, f.lookup.CallCount(), f.deploy.CallCount())
+	}
+	calls := f.model.Requests()
+	if got := resultOf(calls[len(calls)-1].Messages, "d1"); !strings.Contains(got, "tool not found: deploy") {
+		t.Errorf("the call to the newly granted tool answered %q, want tool not found", got)
+	}
+}

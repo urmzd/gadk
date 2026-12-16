@@ -630,8 +630,9 @@ func AtWrapUpStep(ctx context.Context) bool {
 //   - A turn that parks records what its last model call offered
 //     (Parked.Offered), and its continuation offers those tools again,
 //     beside what the policy selects, for the rest of the turn. A call of
-//     the parked batch to a tool that was not offered is not offered then
-//     either: it fails, and no person is asked about it.
+//     the parked batch to a tool that was not offered, one granted since
+//     included, is not offered then either: it fails, and no person is
+//     asked about it.
 //   - The runner keeps policy for its life and the policy keeps its own
 //     state. orchestration/runtime builds a runner per turn, so a policy
 //     built per request (runtime.WithRequestAgentOptions) keeps its state
@@ -1020,6 +1021,7 @@ func (r *Runner) Run(ctx context.Context, t Turn, emit func(context.Context, eve
 	}
 	park := &parker{
 		enabled: t.Park,
+		policy:  r.toolPolicy != nil,
 		tools:   r.tools,
 		agent:   r.rev.Spec.Name,
 		scope:   firstOf(t.Accounting, DefaultAccounting),

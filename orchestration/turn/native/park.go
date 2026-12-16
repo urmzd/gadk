@@ -155,11 +155,12 @@ type Parked struct {
 	// batch. Nil for a batch asked at any other step.
 	WrapUp *WrapUpPark `json:"wrap_up,omitempty"`
 	// Offered names the tools the model call that asked for the pending
-	// batch offered, when it offered fewer than the turn has: under a tool
-	// policy (WithToolPolicy), or at the wrap-up step. A continuation offers
-	// them again, and a call of the batch to any other tool fails as it
-	// would have then. Nil when the call offered every tool, as it did in
-	// every record written before this field.
+	// batch offered: always under a tool policy (WithToolPolicy), and
+	// otherwise when it offered fewer than the turn has, at the wrap-up
+	// step. A continuation under a policy offers them again, and a call of
+	// the batch to any other tool, one granted since included, fails as it
+	// would have then. Nil when a turn without a policy offered every tool,
+	// as in every record written before this field.
 	Offered []string `json:"offered,omitempty"`
 }
 
@@ -463,6 +464,9 @@ func clipText(s string) string {
 // delta loop reads it, so its state is guarded.
 type parker struct {
 	enabled bool
+	// policy is set when a tool policy picks the turn's tools: the parked
+	// record then always names what was offered (Parked.Offered).
+	policy  bool
 	tools   *sdktypes.ToolRegistry
 	agent   string
 	scope   string
@@ -526,9 +530,10 @@ func (p *parker) offer(defs []sdktypes.ToolDef) {
 	p.offered = offered
 }
 
-// offeredSubset is what the parked call offered, in the registry's order,
-// when it offered fewer than the turn's tools; nil when it offered them
-// all or recorded nothing. The caller holds p.mu.
+// offeredSubset is what the parked call offered, in the registry's order:
+// always under a tool policy, and otherwise when it offered fewer than the
+// turn's tools. Nil when a turn without a policy offered them all, or
+// recorded nothing. The caller holds p.mu.
 func (p *parker) offeredSubset() []string {
 	if p.parkedOffered == nil {
 		return nil
@@ -542,7 +547,7 @@ func (p *parker) offeredSubset() []string {
 			partial = true
 		}
 	}
-	if !partial {
+	if !partial && !p.policy {
 		return nil
 	}
 	// A call parks only on a call it offered, so the list is never empty

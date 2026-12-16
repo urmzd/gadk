@@ -154,6 +154,14 @@ type Parked struct {
 	// in their context, and the turn reaches its step limit after the
 	// batch. Nil for a batch asked at any other step.
 	WrapUp *WrapUpPark `json:"wrap_up,omitempty"`
+	// Offered names the tools the model call that asked for the pending
+	// batch offered: always under a tool policy (WithToolPolicy), and
+	// otherwise when it offered fewer than the turn has, at the wrap-up
+	// step. A continuation under a policy offers them again, and a call of
+	// the batch to any other tool, one granted since included, fails as it
+	// would have then. Nil when a turn without a policy offered every tool,
+	// as in every record written before this field.
+	Offered []string `json:"offered,omitempty"`
 }
 
 // WrapUpPark is the wrap-up step a parked batch was asked at.
@@ -456,6 +464,9 @@ func clipText(s string) string {
 // delta loop reads it, so its state is guarded.
 type parker struct {
 	enabled bool
+	// policy is set when a tool policy picks the turn's tools: the parked
+	// record then always names what was offered (Parked.Offered).
+	policy  bool
 	tools   *sdktypes.ToolRegistry
 	agent   string
 	scope   string
@@ -471,6 +482,12 @@ type parker struct {
 	batch   map[string]bool
 	// wrapUp is the wrap-up step the pending batch was asked at, if any.
 	wrapUp *WrapUpPark
+	// offered names the tools the turn's latest model call offered, nil
+	// before its first. A call to any other tool never runs (see
+	// WithToolPolicy).
+	offered map[string]bool
+	// parkedOffered is offered as it was when the turn parked.
+	parkedOffered map[string]bool
 }
 
 func (p *parker) hooks() sdkagent.Hooks {
@@ -490,21 +507,71 @@ func (p *parker) hooks() sdkagent.Hooks {
 			return nil
 		},
 		BeforeModelCall: func(_ context.Context, ev *sdkagent.BeforeModelCallEvent) error {
-			if len(ev.Path) == 0 && p.isParking() {
+			if len(ev.Path) > 0 {
+				return nil
+			}
+			if p.isParking() {
 				return sdkagent.Abort(parkedReason)
 			}
+			p.offer(ev.Tools)
 			return nil
 		},
 	}
+}
+
+// offer records the tools a model call of the turn offers.
+func (p *parker) offer(defs []sdktypes.ToolDef) {
+	offered := make(map[string]bool, len(defs))
+	for _, d := range defs {
+		offered[d.Name] = true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.offered = offered
+}
+
+// offeredSubset is what the parked call offered, in the registry's order:
+// always under a tool policy, and otherwise when it offered fewer than the
+// turn's tools. Nil when a turn without a policy offered them all, or
+// recorded nothing. The caller holds p.mu.
+func (p *parker) offeredSubset() []string {
+	if p.parkedOffered == nil {
+		return nil
+	}
+	var offered []string
+	partial := false
+	for _, d := range p.tools.Definitions() {
+		if p.parkedOffered[d.Name] {
+			offered = append(offered, d.Name)
+		} else {
+			partial = true
+		}
+	}
+	if !partial && !p.policy {
+		return nil
+	}
+	// A call parks only on a call it offered, so the list is never empty
+	// and never reads back as nil.
+	return offered
+}
+
+// wasOffered reports whether the turn's latest model call offered name, or
+// whether no call has recorded what it offered.
+func (p *parker) wasOffered(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.offered == nil || p.offered[name]
 }
 
 // afterModel looks at a message the model just sent, before any of its tool
 // calls run. Every call that needs a person or awaits a result and has no
 // answer is a wait, and any wait parks the whole batch, once, on all of them.
 //
-// At the wrap-up step only the tools the step offers can run, so a call to
-// any other tool waits on nothing: no person is asked to approve a call
-// that would never run, and nothing it awaits starts.
+// Only the tools the call offered can run: at the wrap-up step those the
+// step offers, and under a tool policy those it selected. A call to any
+// other tool waits on nothing: no person is asked to approve a call that
+// would never run, nothing it awaits starts, and a host's hold over a batch
+// none of whose calls can run asks no one.
 func (p *parker) afterModel(ctx context.Context, msg sdktypes.AssistantMessage) {
 	if !p.enabled {
 		return
@@ -514,12 +581,12 @@ func (p *parker) afterModel(ctx context.Context, msg sdktypes.AssistantMessage) 
 	for _, part := range msg.Parts {
 		if tc, ok := part.(sdktypes.ToolCallPart); ok {
 			calls = append(calls, tc)
-			if !atWrapUp || slices.Contains(offered, tc.Name) {
+			if (!atWrapUp || slices.Contains(offered, tc.Name)) && p.wasOffered(tc.Name) {
 				runnable = append(runnable, tc)
 			}
 		}
 	}
-	waits := p.holdWait(ctx, calls)
+	waits := p.holdWait(ctx, runnable)
 	if len(waits) == 0 {
 		waits = p.callWaits(runnable)
 	}
@@ -536,6 +603,7 @@ func (p *parker) afterModel(ctx context.Context, msg sdktypes.AssistantMessage) 
 		return
 	}
 	p.parking, p.waits, p.batch = true, waits, batch
+	p.parkedOffered = p.offered
 	pending := msg
 	p.pending = &pending
 	if atWrapUp {
@@ -853,6 +921,7 @@ func (p *parker) parked(branch []sdktypes.Message, base int, whole bool) (*Parke
 		return nil, err
 	}
 	out.Pending = pending
+	out.Offered = p.offeredSubset()
 	if len(p.answers) > 0 {
 		out.Answers = make(map[string]event.Answer, len(p.answers))
 		for k, v := range p.answers {

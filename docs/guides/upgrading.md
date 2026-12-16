@@ -129,6 +129,16 @@ What changes for existing callers of the agent loop, `orchestration/runtime` and
 | `session_link` with `current`, or with the caller's own ID, fails with `session.ErrInvalid` and the text `a session cannot link to itself` | Before, `current` failed with `session: not found` and the own ID with a bare `session: invalid`. `session` stays required on `session_link`, because a session cannot link to itself. |
 | The Gemini adapter removes a `default_api:` prefix from a function call's name | Before, `default_api:github_workflow_status` reached the agent loop as is and failed with `tool not found`. The conversation keeps the call under the declared name. Only that exact prefix is removed, only by the Gemini adapter, and only when a name follows it. Gemini's function calling docs describe no prefix, and the Vertex AI reference allows letters, digits, `_`, `.` and `-` in a declared name, so the removal never changes a declared name. A dotted `default_api.` name is passed as sent. |
 
+## A tool policy for native turns
+
+What changes for callers of `orchestration/turn/native`:
+
+| Change | Effect |
+| --- | --- |
+| `native.WithToolPolicy(policy, tools...)` is new | Additive. Without it nothing changes. With it each step offers the model only the tools `policy` selects (`agent.ToolPolicy`), such as `selector.DeferredTools`, and `tools` (such as `DeferredTools.Tool()`) are registered beside the grants. A policy tool with a granted tool's name fails `New` with `ErrInvalid`, and `ResolveTools` does not list policy tools. A continuation offers again what the parked call offered. |
+| `native.Parked.Offered` is new | Additive and left out of the JSON when nil. A batch that parks records the tools its model call offered: always under a tool policy, and otherwise when that was fewer than every tool (the wrap-up step). A continuation under a policy offers them again, and a call of the batch to a tool granted since the park is not offered. A record written before reads as one whose call offered every tool. |
+| A call to a tool the model call did not offer puts no question to a person, and a host's hold does not wait on a batch with no other call | Before, the parker asked about any gated call in the batch, offered or not, and held any batch. Without a tool policy every call is offered, so nothing changes; at the wrap-up step the parker already skipped withheld calls, and now a hold over only withheld calls asks no one. The call still fails with the agent loop's `tool not found`. |
+
 ## A wrap-up step before the step limit
 
 What changes for callers of the agent loop, `orchestration/turn/native` and `orchestration/runtime`:

@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 0.84.0 -->
+## 0.84.0 (2026-12-16)
+
+### Features
+
+- **native**: give a turn's last step to wrap-up with chosen tools (#285) ([e280634](https://github.com/urmzd/humagen-sdk/commit/e280634ede51d82654471c807e5c36ac4d3edace))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.83.0...v0.84.0)
+
+
 <!-- sr:release 0.83.0 -->
 ## 0.83.0 (2026-12-15)
 

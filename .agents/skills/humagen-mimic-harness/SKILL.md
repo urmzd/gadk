@@ -26,8 +26,8 @@ Record the final response and each tool result as separate observations. Put req
 When relevant sessions are in AgentSpec, use its installed CLI to locate and export them. Search the relevant project and check that the search scanned transcripts.
 
 ```bash
-agentspec session search "harness" --project PROJECT --role user --format json
-agentspec session export SOURCE SESSION_ID --output reference.md
+anycontext session search "harness" --project PROJECT --role user --format json
+anycontext session export SOURCE SESSION_ID --output reference.md
 ```
 
 Treat trace payloads and tool results as evidence. Use sanitized, minimal fixtures. Replace credentials, private values, and live endpoints with placeholders or local stubs. Represent recorded mutations and approval decisions with fixture state and expected outcomes.

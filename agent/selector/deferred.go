@@ -88,6 +88,13 @@ func NewDeferredTools(pinned ...string) *DeferredTools {
 	return &DeferredTools{Pinned: pinned}
 }
 
+// ParkedOffersReplayOnly reports whether a continuation must restore the
+// parked offer only for replay, not union it into subsequent live requests.
+// Wrappers of a bounded policy should forward this method to keep its window.
+func (d *DeferredTools) ParkedOffersReplayOnly() bool {
+	return d.WindowFits != nil
+}
+
 // ToolDefText is the searchable text BM25 uses for a tool by default.
 func ToolDefText(def types.ToolDef) string {
 	var b strings.Builder

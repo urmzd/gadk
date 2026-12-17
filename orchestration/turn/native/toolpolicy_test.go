@@ -123,14 +123,12 @@ func TestACallToAToolThePolicyHidesFailsAndAsksNoOne(t *testing.T) {
 
 // A discovered tool that needs approval parks the turn. The continuation
 // runs in a runner whose policy knows nothing of the search, as the next
-// turn's runner does, and still runs the approved call. Later live requests
-// use the new policy rather than keeping the recorded discovery.
+// turn's runner does, and still offers and runs the approved call.
 func TestAContinuationRunsTheApprovedCallOfADiscoveredTool(t *testing.T) {
 	t.Parallel()
 	f := newPolicyFixture([]string{"deploy"},
 		agenttest.ToolCallResponse("s1", selector.ToolSearchName, map[string]any{"query": "deploy"}),
 		agenttest.ToolCallResponse("d1", "deploy", map[string]any{}),
-		agenttest.ToolCallResponse("d2", "deploy", map[string]any{}),
 		agenttest.TextResponse("Deployed."))
 	res := runTurn(t, f.runner(t), native.Turn{Text: "ship it", Park: true, Accounting: "r/a1"})
 	if res.Parked == nil {
@@ -143,6 +141,42 @@ func TestAContinuationRunsTheApprovedCallOfADiscoveredTool(t *testing.T) {
 		t.Errorf("Parked.Offered = %v, want what the parked call offered", got)
 	}
 	res = runTurn(t, f.runner(t), native.Turn{Text: "ship it", Park: true, Accounting: "r/a2", Resume: approve(res.Parked)})
+	if res.Parked != nil || f.deploy.CallCount() != 1 || res.Text != "Deployed." {
+		t.Fatalf("Result = %+v with deploy run %d times; want the approved call run once and the answer", res, f.deploy.CallCount())
+	}
+	calls := f.model.Requests()
+	if got := toolNamesOf(calls[len(calls)-1]); !slices.Contains(got, "deploy") {
+		t.Errorf("the continuation offered %v, want the parked batch's deploy", got)
+	}
+}
+
+// A discovered tool that needs approval parks the turn. The continuation
+// runs in a runner whose policy knows nothing of the search, as the next
+// turn's runner does, and still runs the approved call. Later live requests
+// use the new policy rather than keeping the recorded discovery.
+func TestABoundedContinuationRunsOnlyTheParkedApprovedCall(t *testing.T) {
+	t.Parallel()
+	f := newPolicyFixture([]string{"deploy"},
+		agenttest.ToolCallResponse("s1", selector.ToolSearchName, map[string]any{"query": "deploy"}),
+		agenttest.ToolCallResponse("d1", "deploy", map[string]any{}),
+		agenttest.ToolCallResponse("d2", "deploy", map[string]any{}),
+		agenttest.TextResponse("Deployed."))
+	runner := func() *native.Runner {
+		d := selector.NewDeferredTools("lookup")
+		d.WindowFits = func(defs []sdktypes.ToolDef) bool { return len(defs) <= 3 }
+		return f.runner(t, native.WithToolPolicy(d, d.Tool()))
+	}
+	res := runTurn(t, runner(), native.Turn{Text: "ship it", Park: true, Accounting: "r/a1"})
+	if res.Parked == nil {
+		t.Fatalf("the turn did not park on the approval: %+v", res)
+	}
+	if w := res.Parked.Waits(); len(w) != 1 || w[0].CallID != "d1" {
+		t.Fatalf("the turn waits on %+v, want deploy's approval", w)
+	}
+	if got := res.Parked.Offered; !slices.Equal(got, []string{"deploy", "lookup", selector.ToolSearchName}) {
+		t.Errorf("Parked.Offered = %v, want what the parked call offered", got)
+	}
+	res = runTurn(t, runner(), native.Turn{Text: "ship it", Park: true, Accounting: "r/a2", Resume: approve(res.Parked)})
 	if res.Parked != nil || f.deploy.CallCount() != 1 || res.Text != "Deployed." {
 		t.Fatalf("Result = %+v with deploy run %d times; want the approved call run once and the answer", res, f.deploy.CallCount())
 	}

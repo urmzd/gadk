@@ -629,7 +629,9 @@ func AtWrapUpStep(ctx context.Context) bool {
 //     policy, as they inherit its other settings.
 //   - A turn that parks records what its last model call offered
 //     (Parked.Offered), and its continuation restores that granted subset
-//     for the replayed batch only. Subsequent live requests use the policy. A call of
+//     for the replayed batch. Subsequent live requests retain the granted
+//     parked offer unless the policy implements ParkedOffersReplayOnly() bool
+//     and returns true (as bounded DeferredTools does). A call of
 //     the parked batch to a tool that was not offered, one granted since
 //     included, is not offered then either: it fails, and no person is
 //     asked about it.

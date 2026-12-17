@@ -34,6 +34,32 @@ func (t Trace) Names() []string {
 // ask a person for approval. After the first miss, every turn of the runtime
 // fails: build a new runtime for each evaluation.
 func (t Trace) Runtime(opts ...native.Option) (turn.Runtime, error) {
+	return t.RuntimeWithDefinitions(nil, opts...)
+}
+
+// RuntimeWithDefinitions is Runtime with a host's schema-only catalog. If
+// definitions is nil, a retained tool catalog is used when present, otherwise
+// Runtime's inferred signatures are used. A retained catalog cannot be overridden. Otherwise
+// every explicitly granted tool must have a definition in the catalog,
+// including granted tools that the original run did not call. Definitions
+// never grant tools: native resolves only names in the evaluated spec.
+// No executable host tool is accepted; calls still consume only recorded
+// outcomes, and new arguments still fail the evaluation.
+func (t Trace) RuntimeWithDefinitions(definitions []types.ToolDef, opts ...native.Option) (turn.Runtime, error) {
+	if t.ToolCatalog != nil {
+		if definitions != nil {
+			return nil, fmt.Errorf("%w: cannot override a retained tool catalog", ErrInvalid)
+		}
+		var err error
+		definitions, err = t.ToolCatalog.Definitions()
+		if err != nil {
+			return nil, err
+		}
+	}
+	schemas, err := snapshotDefinitions(definitions)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid replay definitions: %v", ErrInvalid, err)
+	}
 	replay, err := NewReplay(t)
 	if err != nil {
 		return nil, err
@@ -63,7 +89,16 @@ func (t Trace) Runtime(opts ...native.Option) (turn.Runtime, error) {
 			history = append(history, types.AssistantMsg(types.ToolCallPart{ID: id, Name: step.Name, Arguments: args}), types.ToolResults(types.ToolResultPart{CallID: id, Parts: []types.ToolOutputPart{types.Text(output)}, IsError: step.Error != ""}))
 		}
 	}
-	catalog := native.ToolsFunc(func(name string) (types.Tool, error) { return t.tool(name, replay) })
+	catalog := native.ToolsFunc(func(name string) (types.Tool, error) {
+		if schemas == nil {
+			return t.tool(name, replay)
+		}
+		def, ok := schemas[name]
+		if !ok {
+			return nil, fmt.Errorf("%w: no replay definition for %q", native.ErrNoSuchTool, name)
+		}
+		return replayTool(def, replay), nil
+	})
 	// Last, so the recording replaces a retriever and tools in opts.
 	engine := native.Runtime{Options: append(slices.Clone(opts), native.WithRetriever(retriever), native.WithRecordedTools(catalog, history))}
 	return turn.Func(func(ctx context.Context, def turn.Pinned, in turn.Input, emit func(context.Context, event.Body) error) (turn.Result, error) {

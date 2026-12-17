@@ -48,9 +48,16 @@ type sessionTool struct {
 }
 
 func (t *sessionTool) Definition() sdktypes.ToolDef {
+	def, _ := SessionToolDefinition(t.name)
+	return def
+}
+
+// SessionToolDefinition returns the schema of a session tool without a
+// runtime, a session or a callable. It does not grant the named tool.
+func SessionToolDefinition(name string) (sdktypes.ToolDef, bool) {
 	p := map[string]sdktypes.PropertyDef{}
 	required := []string{}
-	switch t.name {
+	switch name {
 	case "session_call":
 		p["agent"] = sdktypes.PropertyDef{Type: "string", Description: "An agent in your call policy"}
 		p["text"] = sdktypes.PropertyDef{Type: "string", Description: "The request"}
@@ -73,8 +80,10 @@ func (t *sessionTool) Definition() sdktypes.ToolDef {
 		p["session"] = sdktypes.PropertyDef{Type: "string", Description: "The ID (s_ and 32 hex digits) of another session in your session tree to link to yours. A session cannot link to itself"}
 		p["kind"] = sdktypes.PropertyDef{Type: "string", Description: "context or evidence"}
 		required = []string{"session"}
+	default:
+		return sdktypes.ToolDef{}, false
 	}
-	return sdktypes.ToolDef{Name: t.name, Description: strings.ReplaceAll(t.name, "_", " ") + " within your session tree", Parameters: sdktypes.ParameterSchema{Type: "object", Properties: p, Required: required}}
+	return sdktypes.ToolDef{Name: name, Description: strings.ReplaceAll(name, "_", " ") + " within your session tree", Parameters: sdktypes.ParameterSchema{Type: "object", Properties: p, Required: required}}, true
 }
 func (t *sessionTool) AwaitQuestion(c sdktypes.ToolCallPart) (event.Question, bool) {
 	if t.name != "session_call" && t.name != "session_listen" {

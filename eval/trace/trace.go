@@ -11,6 +11,8 @@ import (
 // Trace contains recorded tool outcomes. Replaying it never reaches a live tool.
 // The original run reference is provenance, not authority to read another run.
 type Trace struct {
+	// ToolCatalog is optional versioned schema evidence, never a grant.
+	ToolCatalog *ToolCatalogSnapshot `json:"tool_catalog,omitempty"`
 	// Fixtures are outcomes a person supplies for calls after the synthetic
 	// branch point. Fork leaves them empty: a recorded later call has no
 	// evidence on the edited branch.
@@ -36,6 +38,16 @@ func (t Trace) Validate() error {
 		return fmt.Errorf("%w: a trace needs a run and at most 100 tool outcomes", ErrInvalid)
 	}
 	total := 0
+	if t.ToolCatalog != nil {
+		if _, err := t.ToolCatalog.Definitions(); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(t.ToolCatalog)
+		if err != nil {
+			return err
+		}
+		total += len(raw)
+	}
 	if t.Retrieval != nil {
 		if err := t.Retrieval.Validate(); err != nil {
 			return err

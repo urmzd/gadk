@@ -32,13 +32,17 @@ func (t Trace) Definitions() []types.ToolDef {
 }
 
 func (t Trace) tool(name string, replay *Replay) (types.Tool, error) {
-	return &types.ToolFunc{Def: t.definition(name), Fn: func(_ context.Context, args map[string]any) (string, error) {
+	return replayTool(t.definition(name), replay), nil
+}
+
+func replayTool(def types.ToolDef, replay *Replay) types.Tool {
+	return &types.ToolFunc{Def: def, Fn: func(_ context.Context, args map[string]any) (string, error) {
 		if args == nil {
 			// A call sent with no arguments matches a recorded {}.
 			args = map[string]any{}
 		}
-		return replay.Execute(name, args)
-	}}, nil
+		return replay.Execute(def.Name, args)
+	}}
 }
 
 func replayProperty(v any) types.PropertyDef {

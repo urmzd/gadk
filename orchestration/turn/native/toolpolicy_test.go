@@ -355,9 +355,10 @@ func TestAToolGrantedAfterTheParkIsNotOfferedToItsBatch(t *testing.T) {
 	build := func(tools ...string) *native.Runner {
 		rev := f.rev
 		rev.Spec.Tools = tools
-		// Every tool the agent has at the park is pinned, so the parked
-		// call offers them all.
-		deferred := selector.NewDeferredTools("lookup", "notes")
+		// Every tool granted at the park is pinned. The continuation
+		// also grants and pins deploy: it may be offered to a later live
+		// request, but must not become executable in the replayed batch.
+		deferred := selector.NewDeferredTools("lookup", "notes", "deploy")
 		r, err := native.New(rev,
 			native.WithTools(native.StaticTools(f.lookup, f.deploy, f.notes)),
 			native.WithProvider(native.ProviderOffline, func(native.Spec) (sdktypes.Provider, error) { return f.model, nil }),

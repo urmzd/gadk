@@ -40,9 +40,12 @@ import (
 //   - orchestration_event_append writes the event with no position yet: a
 //     unique negative tseq (from orchestration_events_unpositioned_seq),
 //     which no reader scans, since cursors start at zero. The only row it
-//     locks is its run's high-water mark, so publishes to one tenant, from
-//     any process and in any caller's transaction, commit in parallel; only
-//     publishes to the same run wait on each other, and a run has one writer.
+//     locks after the tenant's one-time counter initialization is its run's
+//     high-water mark, so publishes to one tenant, from any process and in
+//     any caller's transaction, commit in parallel; only publishes to the
+//     same run wait on each other, and a run has one writer. The counter
+//     starts at zero before a negative event can commit; PublishTx creates it
+//     in a short transaction so concurrent outbox transactions do not wait.
 //     It names no sequence of the table's own: a table renamed from an older
 //     name keeps its id sequence under that older name.
 //   - orchestration_event_position runs after the append committed, in a short
@@ -106,7 +109,7 @@ UPDATE orchestration_events e SET tseq = n.base + n.rn
 		FROM orchestration_events f WHERE f.tseq IS NULL) n
 	WHERE e.id = n.id;
 INSERT INTO orchestration_event_tenants (tenant, top)
-	SELECT tenant, max(tseq) FROM orchestration_events WHERE tseq > 0 GROUP BY tenant
+	SELECT tenant, max(GREATEST(tseq, 0)) FROM orchestration_events GROUP BY tenant
 	ON CONFLICT (tenant) DO UPDATE SET top = GREATEST(orchestration_event_tenants.top, EXCLUDED.top);
 UPDATE orchestration_event_tenants SET top = 0 WHERE top < 0;
 ALTER TABLE orchestration_events ALTER COLUMN tseq SET NOT NULL;
@@ -164,6 +167,8 @@ BEGIN
 			RETURN NULL;
 		END IF;
 	END IF;
+	INSERT INTO orchestration_event_tenants (tenant, top) VALUES (p_tenant, 0)
+		ON CONFLICT DO NOTHING;
 	INSERT INTO orchestration_events (tenant, tseq, channel, type, run, seq, event_id, body)
 		VALUES (p_tenant, -nextval('orchestration_events_unpositioned_seq'), p_channel, p_type, p_run, GREATEST(p_seq, 0), p_event_id, p_body)
 		ON CONFLICT DO NOTHING
@@ -433,6 +438,24 @@ func (p *Postgres) append(ctx context.Context, q querier, e event.Envelope, xact
 	body, err := json.Marshal(e)
 	if err != nil {
 		return 0, fmt.Errorf("bus: encode %s %q: %w", e.Type, e.ID, err)
+	}
+	// Keep established tenants on the caller's connection, even when
+	// transactions occupy every pool slot. Only a new tenant needs an
+	// independent commit so concurrent outboxes can overlap. Bound the
+	// acquisition too, so saturation cannot deadlock the first publishers.
+	if xact {
+		var exists bool
+		if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM orchestration_event_tenants WHERE tenant = $1)", e.Tenant).Scan(&exists); err != nil {
+			return 0, fmt.Errorf("bus: check tenant counter: %w", err)
+		}
+		if !exists {
+			initCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, err := p.pool.Exec(initCtx, "INSERT INTO orchestration_event_tenants (tenant, top) VALUES ($1, 0) ON CONFLICT DO NOTHING", e.Tenant)
+			cancel()
+			if err != nil {
+				return 0, fmt.Errorf("bus: initialize tenant counter: %w", err)
+			}
+		}
 	}
 	var (
 		id  *int64
@@ -740,21 +763,21 @@ func (s *pgStream) read(ctx context.Context, after int64, wake <-chan struct{}, 
 	}
 }
 
-// pgQuery narrows the scan as far as SQL can: the tenant, a channel prefix,
-// the run, the cursor over run sequences and the part. Accepts decides the
-// rest.
+// pgQuery reads a bounded page before applying the part. Keeping the part out
+// of this query lets batch advance its scan cursor over rows assigned to other
+// parts instead of repeating the same filtered scan on every wake. Accepts
+// decides the part and the remaining subscription predicates.
 var pgQuery = `SELECT tseq, body FROM orchestration_events
 WHERE tseq > $1 AND tenant = $2
 AND (seq = 0 OR seq > $3)
 AND ($4 = '' OR run = $4)
 AND EXISTS (SELECT 1 FROM unnest($5::text[]) AS p(prefix) WHERE starts_with(channel, p.prefix))
-AND ($6::int < 2 OR orchestration_event_part(run, channel, $6::int) = $7::int)
 ORDER BY tseq LIMIT ` + strconv.Itoa(readBatch)
 
 // batch reads one page after the cursor and hands what the subscription
 // accepts to the consumer, advancing the cursor past every row it read.
 func (s *pgStream) batch(ctx context.Context, after *int64) (int, error) {
-	rows, err := s.p.pool.Query(ctx, pgQuery, *after, s.sub.Tenant, int64(s.sub.From), s.sub.Run, s.sub.Channels, s.sub.Partitions, s.sub.Partition) //nolint:gosec // bus positions are BIGSERIAL ids, never negative
+	rows, err := s.p.pool.Query(ctx, pgQuery, *after, s.sub.Tenant, int64(s.sub.From), s.sub.Run, s.sub.Channels) //nolint:gosec // bus positions are BIGSERIAL ids, never negative
 	if err != nil {
 		return 0, fmt.Errorf("bus: read %s: %w", s.sub.Tenant, err)
 	}

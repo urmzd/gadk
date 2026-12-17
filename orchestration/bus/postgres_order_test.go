@@ -324,6 +324,56 @@ func TestPostgresOldAndNewPublishersShareOneOrder(t *testing.T) {
 	wantEveryEventOnceInOrder(t, o.wait(t), runs)
 }
 
+// A new publisher can stop after appending the first event of a tenant but
+// before positioning it. If an old process migrates meanwhile, it must not
+// derive a negative tenant top and assign position zero to its next event:
+// readers start after zero and would never deliver that event.
+func TestPostgresRollingDeployDoesNotAssignPositionZero(t *testing.T) {
+	b, pool := newOrderBus(t)
+	pending := runEvent("pending", 1)
+	pending.Time = time.Now().UTC()
+	body, err := json.Marshal(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), `SELECT orchestration_event_append($1, $2, $3, $4, $5, $6, $7)`,
+		pending.Tenant, pending.Channel, pending.Type, pending.Run, int64(pending.Seq), pending.ID, string(body)); err != nil {
+		t.Fatal(err)
+	}
+	var top int64
+	if err := pool.QueryRow(t.Context(), `SELECT top FROM orchestration_event_tenants WHERE tenant = $1`, pending.Tenant).Scan(&top); err != nil || top != 0 {
+		t.Fatalf("tenant top = %d, %v; want zero before the event is positioned", top, err)
+	}
+	// Model an event committed by the vulnerable release before this one
+	// migrated: its negative event exists without a tenant counter.
+	if _, err := pool.Exec(t.Context(), `DELETE FROM orchestration_event_tenants WHERE tenant = $1`, pending.Tenant); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(t.Context(), `SELECT top FROM orchestration_event_tenants WHERE tenant = $1`, pending.Tenant).Scan(&top); err != nil || top != 0 {
+		t.Fatalf("migrated tenant top = %d, %v; want zero before the event is positioned", top, err)
+	}
+
+	oldMigrate(t, pool)
+	if err := oldPublish(t.Context(), pool, runEvent("old", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish(t.Context(), runEvent("current", 1)); err != nil {
+		t.Fatal(err)
+	}
+	var zero int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM orchestration_events WHERE tenant = $1 AND tseq = 0`, pending.Tenant).Scan(&zero); err != nil || zero != 0 {
+		t.Fatalf("events at position zero = %d, %v; want none", zero, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	o := observe(ctx, b, "observer", 3)
+	wantEveryEventOnceInOrder(t, o.wait(t), map[string]uint64{"pending": 1, "old": 1, "current": 1})
+}
+
 // A publisher that stopped after writing its event and before positioning
 // it leaves the event without a position. A process reading the tenant
 // positions it within a few poll intervals.

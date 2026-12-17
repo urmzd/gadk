@@ -27,12 +27,13 @@
 // A driver never starts an instance weaker than its spec, so Start returns
 // isolate.ErrUnsupported for these:
 //
-//   - Network. A pod always has an interface. The driver refuses to start
-//     a pod unless the namespace's NetworkPolicies isolate it in both
-//     directions with no allow rule (a default-deny policy, which the
-//     cluster's network plugin must enforce). That gives no route, not the
-//     docker driver's loopback-only network. A spec with a proxy
-//     (Network.Proxy) is refused, as in the docker driver.
+//   - Network. A pod always has an interface, and Kubernetes NetworkPolicy
+//     does not block traffic between a pod and its node. The driver refuses
+//     to start a pod unless Config.CheckNodeEgress verifies an independent
+//     node-level control and the namespace's NetworkPolicies isolate the pod
+//     in both directions with no allow rule. Together those controls give no
+//     route, not the docker driver's loopback-only network. A spec with a
+//     proxy (Network.Proxy) is refused, as in the docker driver.
 //   - Connectors. The containers of a pod share one network namespace, so
 //     a connectors compartment would share loopback with the workload.
 //   - PIDs. Kubernetes has no per-pod PIDs field; the kubelet's
@@ -211,6 +212,13 @@ type Config struct {
 	Tolerations  []Toleration
 	// PriorityClassName is the pods' PriorityClass, when set.
 	PriorityClassName string
+	// CheckNodeEgress verifies that a control independent of Kubernetes
+	// NetworkPolicy, such as a CNI host policy or node firewall, currently
+	// blocks sandbox pods from node-local and host-network endpoints. It must
+	// cover every node on which NodeSelector and Tolerations let these pods
+	// run. Check and Start call it every time they check the network boundary;
+	// nil makes both refuse with isolate.ErrUnsupported.
+	CheckNodeEgress func(context.Context) error
 
 	// PodPIDsLimit is the kubelet's per-pod PIDs limit on the nodes the
 	// pods run on, as the operator configured it; zero is unknown. Under
@@ -434,8 +442,9 @@ func (d *Driver) Start(ctx context.Context, spec isolate.Spec) (isolate.Instance
 }
 
 // Check says why Start would refuse now, without starting anything: Run is
-// not renewing the owner Lease, the API server does not answer, or the
-// namespace's NetworkPolicies do not deny sandbox pods all traffic.
+// not renewing the owner Lease, the API server does not answer, the
+// node-level egress check fails, or the namespace's NetworkPolicies do
+// not deny sandbox pods all traffic.
 // Readiness checks call it.
 func (d *Driver) Check(ctx context.Context) error {
 	if !d.leaseFresh() {

@@ -9,16 +9,24 @@ import (
 	"github.com/urmzd/humagen-sdk/sandbox/isolate"
 )
 
-// checkNetwork refuses to start a pod with labels unless the namespace's
-// NetworkPolicies isolate it in both directions and allow it nothing.
+// checkNetwork refuses to start a pod with labels unless an independent
+// node-level control and the namespace's NetworkPolicies together isolate it
+// in both directions and allow it nothing.
 // Policies add up: a pod is isolated for egress (or ingress) once any
 // policy that selects it has that type, and may then reach what any
 // selecting policy of that type allows. So every selecting policy must
 // have no rule, and at least one of them must name each type.
 //
-// The cluster's network plugin enforces the policies; the driver cannot
-// see whether it does.
+// Kubernetes NetworkPolicy does not block traffic between a pod and its node.
+// CheckNodeEgress must verify a separate CNI host policy or firewall before
+// the NetworkPolicies can satisfy Network's no-route contract.
 func (d *Driver) checkNetwork(ctx context.Context, labels map[string]string) error {
+	if d.cfg.CheckNodeEgress == nil {
+		return fmt.Errorf("%w: kubernetes: Config.CheckNodeEgress must verify that an independent node-level control blocks sandbox pod egress", isolate.ErrUnsupported)
+	}
+	if err := d.cfg.CheckNodeEgress(ctx); err != nil {
+		return fmt.Errorf("%w: kubernetes: check node-level egress isolation: %w", isolate.ErrStart, err)
+	}
 	policies, err := d.api.listNetworkPolicies(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: kubernetes: list NetworkPolicies: %w", isolate.ErrStart, err)

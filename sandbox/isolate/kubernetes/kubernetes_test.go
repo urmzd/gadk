@@ -194,6 +194,30 @@ func TestStartNeedsTheNamespaceToDenyAllTraffic(t *testing.T) {
 	}
 }
 
+func TestStartNeedsIndependentNodeEgressIsolation(t *testing.T) {
+	checkFailed := errors.New("host firewall unavailable")
+	for _, tc := range []struct {
+		name  string
+		check func(context.Context) error
+		want  error
+	}{
+		{"no check", nil, isolate.ErrUnsupported},
+		{"failed check", func(context.Context) error { return checkFailed }, checkFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newFakeCluster(t)
+			d := newTestDriver(t, fc, func(c *Config) { c.CheckNodeEgress = tc.check })
+			err := startErr(t, d, isolate.Spec{})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			if got := fc.podNames(); len(got) != 0 {
+				t.Fatalf("pods started without node egress isolation: %v", got)
+			}
+		})
+	}
+}
+
 // Admission can change a pod (Autopilot raises resources to its ratios, a
 // webhook can add a sidecar or a volume). The driver refuses a pod weaker
 // than the one it asked for, and deletes it.

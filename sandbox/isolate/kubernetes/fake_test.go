@@ -534,7 +534,8 @@ func newTestDriver(t *testing.T, fc *fakeCluster, mod func(*Config)) *Driver {
 	cfg := Config{
 		Namespace: "sandbox", Owner: "server-0",
 		APIServer: fc.srv.URL, TokenFile: fc.tokenFile, HTTPClient: fc.srv.Client(),
-		PodPIDsLimit: 64, StartTimeout: 20 * time.Second, Log: io.Discard,
+		CheckNodeEgress: func(context.Context) error { return nil },
+		PodPIDsLimit:    64, StartTimeout: 20 * time.Second, Log: io.Discard,
 	}
 	if mod != nil {
 		mod(&cfg)

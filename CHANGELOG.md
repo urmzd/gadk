@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 0.86.1 -->
+## 0.86.1 (2026-12-17)
+
+### Bug Fixes
+
+- enforce node isolation and bound event scans during upgrades (#292) ([0197200](https://github.com/urmzd/humagen-sdk/commit/0197200cbb396564486899b930198fcba0072f20))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.86.0...v0.86.1)
+
+
 <!-- sr:release 0.86.0 -->
 ## 0.86.0 (2026-12-16)
 

@@ -628,8 +628,10 @@ func AtWrapUpStep(ctx context.Context) bool {
 //   - The sub-agents a turn starts in humagen's agent loop inherit the
 //     policy, as they inherit its other settings.
 //   - A turn that parks records what its last model call offered
-//     (Parked.Offered), and its continuation offers those tools again,
-//     beside what the policy selects, for the rest of the turn. A call of
+//     (Parked.Offered), and its continuation restores that granted subset
+//     for the replayed batch. Subsequent live requests retain the granted
+//     parked offer unless the policy implements ParkedOffersReplayOnly() bool
+//     and returns true (as bounded DeferredTools does). A call of
 //     the parked batch to a tool that was not offered, one granted since
 //     included, is not offered then either: it fails, and no person is
 //     asked about it.
@@ -1059,7 +1061,7 @@ func (r *Runner) Run(ctx context.Context, t Turn, emit func(context.Context, eve
 		agentCfg.Hooks = append(agentCfg.Hooks, scoped.hooks())
 	}
 	if r.toolPolicy != nil {
-		agentCfg.ToolPolicy = offeringParked(r.toolPolicy, r.rev.Spec.Name, t.Resume, pending)
+		agentCfg.ToolPolicy = offeringParked(r.toolPolicy, r.rev.Spec.Name, t.Resume, pending, provider)
 	}
 	if r.forceFinal && !r.rev.Spec.FailAtStepLimit {
 		// The iteration limit only. After the tool error limit or repeated

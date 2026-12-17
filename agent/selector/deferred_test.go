@@ -279,3 +279,100 @@ func TestDeferredToolsConcurrentSearch(t *testing.T) {
 		t.Error("concurrent searches discovered nothing")
 	}
 }
+
+func TestDeferredWindowReplacesAndRediscoveriesStayBounded(t *testing.T) {
+	policy := &DeferredTools{
+		Pinned:         []string{"pinned"},
+		DefaultResults: 1,
+		WindowFits: func(defs []types.ToolDef) bool {
+			return len(defs) <= 4 && !slices.ContainsFunc(defs, func(d types.ToolDef) bool { return d.Name == "oversized" })
+		},
+	}
+	defs := []types.ToolDef{
+		{Name: ToolSearchName}, {Name: "pinned"},
+		{Name: "alpha", Description: "alpha"}, {Name: "beta", Description: "beta"},
+		{Name: "gamma", Description: "gamma"}, {Name: "oversized", Description: "oversized"},
+	}
+	ctx := agent.WithRunScope(t.Context(), agent.RunScope{Agent: "worker"})
+	selectNames := func(want ...string) {
+		t.Helper()
+		got, err := policy.Select(ctx, "worker", defs)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("Select = %v, %v; want %v", got, err, want)
+		}
+	}
+	search := func(query string) string {
+		t.Helper()
+		got, err := policy.Tool().Execute(ctx, map[string]any{"query": query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	selectNames(ToolSearchName, "pinned")
+	if got := search("alpha"); got != `{"tools":["alpha"]}` {
+		t.Fatal(got)
+	}
+	if got := search("beta"); got != `{"tools":["beta"]}` {
+		t.Fatal(got)
+	}
+	if got := search("gamma"); !strings.Contains(got, "No matching tools fit") {
+		t.Fatal(got)
+	}
+	selectNames(ToolSearchName, "pinned", "alpha", "beta")
+	if got := search("oversized"); !strings.Contains(got, "No matching tools fit") {
+		t.Fatal(got)
+	}
+	selectNames(ToolSearchName, "pinned", "alpha", "beta")
+	if got := search("gamma"); got != `{"tools":["gamma"]}` {
+		t.Fatal(got)
+	}
+	selectNames(ToolSearchName, "pinned", "gamma")
+	if got := search("alpha"); got != `{"tools":["alpha"]}` {
+		t.Fatal(got)
+	}
+	selectNames(ToolSearchName, "pinned", "alpha")
+	defs = slices.DeleteFunc(defs, func(d types.ToolDef) bool { return d.Name == "alpha" })
+	selectNames(ToolSearchName, "pinned")
+}
+
+func TestDeferredWindowConcurrentSearchesShareBudget(t *testing.T) {
+	policy := &DeferredTools{DefaultResults: 1, WindowFits: func(defs []types.ToolDef) bool { return len(defs) <= 3 }}
+	defs := []types.ToolDef{{Name: ToolSearchName}}
+	for _, name := range []string{"alpha", "beta", "gamma", "delta"} {
+		defs = append(defs, types.ToolDef{Name: name, Description: name})
+	}
+	ctx := agent.WithRunScope(t.Context(), agent.RunScope{Agent: "worker"})
+	if _, err := policy.Select(ctx, "worker", defs); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	results := make(chan string, 4)
+	for _, name := range []string{"alpha", "beta", "gamma", "delta"} {
+		wg.Go(func() {
+			got, err := policy.Tool().Execute(ctx, map[string]any{"query": name})
+			if err != nil {
+				t.Error(err)
+			}
+			results <- got
+		})
+	}
+	wg.Wait()
+	close(results)
+	got, err := policy.Select(ctx, "worker", defs)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("visible %v, err %v", got, err)
+	}
+	for result := range results {
+		var decoded struct {
+			Tools []string `json:"tools"`
+		}
+		if json.Unmarshal([]byte(result), &decoded) == nil {
+			for _, name := range decoded.Tools {
+				if !slices.Contains(got, name) {
+					t.Fatalf("reported %s but not offered: %v", name, got)
+				}
+			}
+		}
+	}
+}

@@ -1051,6 +1051,12 @@ func newReplayFirst(inner sdktypes.Provider, msg sdktypes.AssistantMessage) *rep
 	return r
 }
 
+func (r *replayFirst) replayed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.used
+}
+
 func (r *replayFirst) Stream(ctx context.Context, req sdktypes.Request) (<-chan sdktypes.Delta, error) {
 	r.mu.Lock()
 	first := !r.used

@@ -31,7 +31,7 @@ const (
 // tools, returns their full schemas, and discovers them: from the next turn
 // they are sent like any other tool. Discovery lasts for the rest of the
 // conversation (see agent.RunScope), so a schema found once is not searched
-// for again.
+// for again, unless WindowFits is configured.
 //
 // Register Tool() on the agent next to the tools it hides. When the turn's
 // tools do not include tool_search (for example in a sub-agent that inherits
@@ -46,6 +46,17 @@ const (
 type DeferredTools struct {
 	// Pinned names tools that are always sent.
 	Pinned []string
+	// PinnedFor optionally computes pinned names from the current granted
+	// definitions. It replaces Pinned and must be safe for concurrent use.
+	PinnedFor func([]types.ToolDef) []string
+	// WindowFits optionally bounds the visible definitions, including pinned
+	// tools and tool_search. A successful search replaces the previous
+	// step's discovered tools; searches in the same step share the window,
+	// and do not displace one another. An oversized match is skipped.
+	// Pinned tools are never removed. The callback must be pure and safe
+	// for concurrent use. With a window, search returns names only: their
+	// full definitions are available in the next model request.
+	WindowFits func([]types.ToolDef) bool
 	// Search ranks hidden tools for tool_search. nil uses BM25 over each
 	// tool's name, description, and parameter names and descriptions.
 	Search Selector[types.ToolDef]
@@ -67,11 +78,21 @@ type DeferredTools struct {
 type deferredScope struct {
 	defs       []types.ToolDef // the turn's full tool set, as last selected
 	discovered map[string]bool
+	pinned     []string
+	// fresh means this step already admitted a search result.
+	fresh bool
 }
 
 // NewDeferredTools returns a policy that always sends the pinned tools.
 func NewDeferredTools(pinned ...string) *DeferredTools {
 	return &DeferredTools{Pinned: pinned}
+}
+
+// ParkedOffersReplayOnly reports whether a continuation must restore the
+// parked offer only for replay, not union it into subsequent live requests.
+// Wrappers of a bounded policy should forward this method to keep its window.
+func (d *DeferredTools) ParkedOffersReplayOnly() bool {
+	return d.WindowFits != nil
 }
 
 // ToolDefText is the searchable text BM25 uses for a tool by default.
@@ -106,6 +127,25 @@ func (d *DeferredTools) Select(ctx context.Context, owner string, defs []types.T
 	defer d.mu.Unlock()
 	scope := d.scopeLocked(key)
 	scope.defs = slices.Clone(defs)
+	scope.pinned = slices.Clone(d.Pinned)
+	if d.PinnedFor != nil {
+		scope.pinned = slices.Clone(d.PinnedFor(defs))
+	}
+	if d.WindowFits != nil {
+		// Reconcile changed grants/definitions before offering anything.
+		kept := map[string]bool{}
+		for _, def := range defs {
+			if !scope.discovered[def.Name] || d.pinnedLocked(scope, def.Name) {
+				continue
+			}
+			kept[def.Name] = true
+			if !d.WindowFits(d.windowLocked(scope, kept)) {
+				delete(kept, def.Name)
+			}
+		}
+		scope.discovered = kept
+		scope.fresh = false
+	}
 	for _, def := range defs {
 		if d.visibleLocked(scope, def.Name) {
 			names = append(names, def.Name)
@@ -143,7 +183,55 @@ func (d *DeferredTools) Forget(scope agent.RunScope) {
 func (d *DeferredTools) Tool() types.Tool { return &toolSearch{policy: d} }
 
 func (d *DeferredTools) visibleLocked(scope *deferredScope, name string) bool {
-	return name == ToolSearchName || slices.Contains(d.Pinned, name) || scope.discovered[name]
+	return d.pinnedLocked(scope, name) || scope.discovered[name]
+}
+
+func (d *DeferredTools) pinnedLocked(scope *deferredScope, name string) bool {
+	return name == ToolSearchName || slices.Contains(scope.pinned, name)
+}
+
+func (d *DeferredTools) windowLocked(scope *deferredScope, discovered map[string]bool) []types.ToolDef {
+	var defs []types.ToolDef
+	for _, def := range scope.defs {
+		if d.pinnedLocked(scope, def.Name) || discovered[def.Name] {
+			defs = append(defs, def)
+		}
+	}
+	return defs
+}
+
+// admitLocked replaces the old window on the first successful search of a
+// step, then fills the same window for parallel searches. Only definitions
+// in the current grant snapshot can be returned, including after a race
+// between ranking and selection.
+func (d *DeferredTools) admitLocked(scope *deferredScope, found []types.ToolDef) []types.ToolDef {
+	kept := map[string]bool{}
+	if scope.fresh {
+		for name := range scope.discovered {
+			kept[name] = true
+		}
+	}
+	var admitted []types.ToolDef
+	for _, candidate := range found {
+		i := slices.IndexFunc(scope.defs, func(def types.ToolDef) bool { return def.Name == candidate.Name })
+		if i < 0 || d.pinnedLocked(scope, candidate.Name) {
+			continue
+		}
+		def := scope.defs[i]
+		if !kept[def.Name] {
+			kept[def.Name] = true
+			if !d.WindowFits(d.windowLocked(scope, kept)) {
+				delete(kept, def.Name)
+				continue
+			}
+		}
+		admitted = append(admitted, def)
+	}
+	if len(admitted) > 0 {
+		scope.discovered = kept
+		scope.fresh = true
+	}
+	return admitted
 }
 
 func (d *DeferredTools) scopeLocked(key string) *deferredScope {
@@ -208,6 +296,12 @@ func (d *DeferredTools) search(ctx context.Context, query string, k int) ([]type
 	defer d.mu.Unlock()
 	// The scope may have been evicted or forgotten while ranking ran; the
 	// result is still returned, and discovery is recorded if it still exists.
+	if d.WindowFits != nil {
+		if current, ok := d.scopes[key]; ok && current == s {
+			return d.admitLocked(current, found), nil
+		}
+		return nil, nil
+	}
 	if s, ok := d.scopes[key]; ok {
 		for _, def := range found {
 			s.discovered[def.Name] = true
@@ -219,10 +313,14 @@ func (d *DeferredTools) search(ctx context.Context, query string, k int) ([]type
 type toolSearch struct{ policy *DeferredTools }
 
 func (t *toolSearch) Definition() types.ToolDef {
+	description := "Search for tools that are available but not yet loaded. " +
+		"Returns the full definitions of the best matches; matched tools can be called from the next turn on."
+	if t.policy.WindowFits != nil {
+		description = "Search for tools that are available but not yet loaded. Returns names; their definitions are offered on the next step. A later search may unload previously discovered tools."
+	}
 	return types.ToolDef{
-		Name: ToolSearchName,
-		Description: "Search for tools that are available but not yet loaded. " +
-			"Returns the full definitions of the best matches; matched tools can be called from the next turn on.",
+		Name:        ToolSearchName,
+		Description: description,
 		Parameters: types.ParameterSchema{
 			Type:     types.SchemaObject,
 			Required: []string{"query"},
@@ -255,7 +353,20 @@ func (t *toolSearch) Execute(ctx context.Context, args map[string]any) (string, 
 		return "", err
 	}
 	if len(found) == 0 {
+		if t.policy.WindowFits != nil {
+			return "No matching tools fit the current discovery window. Try a more specific query in your next step.", nil
+		}
 		return "No matching tools. Try different keywords.", nil
+	}
+	if t.policy.WindowFits != nil {
+		names := make([]string, 0, len(found))
+		for _, def := range found {
+			names = append(names, def.Name)
+		}
+		out, err := json.Marshal(struct {
+			Tools []string `json:"tools"`
+		}{names})
+		return string(out), err
 	}
 	// Only what the model needs to call the tool: the capability class is
 	// policy metadata and is never shown to the model.

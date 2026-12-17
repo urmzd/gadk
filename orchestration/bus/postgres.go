@@ -439,13 +439,22 @@ func (p *Postgres) append(ctx context.Context, q querier, e event.Envelope, xact
 	if err != nil {
 		return 0, fmt.Errorf("bus: encode %s %q: %w", e.Type, e.ID, err)
 	}
-	// The append function also creates this row, so every SQL caller leaves
-	// a nonnegative top before its unpositioned event can commit. Do it in a
-	// short transaction first for PublishTx: otherwise concurrent first
-	// publishes of a tenant would wait for the caller's transaction to end.
+	// Keep established tenants on the caller's connection, even when
+	// transactions occupy every pool slot. Only a new tenant needs an
+	// independent commit so concurrent outboxes can overlap. Bound the
+	// acquisition too, so saturation cannot deadlock the first publishers.
 	if xact {
-		if _, err := p.pool.Exec(ctx, `INSERT INTO orchestration_event_tenants (tenant, top) VALUES ($1, 0) ON CONFLICT DO NOTHING`, e.Tenant); err != nil {
-			return 0, fmt.Errorf("bus: initialize tenant %s: %w", e.Tenant, err)
+		var exists bool
+		if err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM orchestration_event_tenants WHERE tenant = $1)", e.Tenant).Scan(&exists); err != nil {
+			return 0, fmt.Errorf("bus: check tenant counter: %w", err)
+		}
+		if !exists {
+			initCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, err := p.pool.Exec(initCtx, "INSERT INTO orchestration_event_tenants (tenant, top) VALUES ($1, 0) ON CONFLICT DO NOTHING", e.Tenant)
+			cancel()
+			if err != nil {
+				return 0, fmt.Errorf("bus: initialize tenant counter: %w", err)
+			}
 		}
 	}
 	var (

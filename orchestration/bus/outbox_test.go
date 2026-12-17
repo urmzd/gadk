@@ -203,3 +203,28 @@ func TestPostgresPublishTxRefusesNoTransaction(t *testing.T) {
 		t.Fatalf("err = %v, want ErrInvalid", err)
 	}
 }
+
+func TestPostgresPublishTxEstablishedTenantWithFullPool(t *testing.T) {
+	b, pool, _ := newOutboxBus(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ev := runEvent("saturated", 1)
+	if _, err := pool.Exec(ctx, "INSERT INTO orchestration_event_tenants (tenant, top) VALUES ($1, 0)", ev.Tenant); err != nil {
+		t.Fatal(err)
+	}
+	for i := int32(1); i < pool.Config().MaxConns; i++ {
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Release()
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if err := b.PublishTx(ctx, tx, ev); err != nil {
+		t.Fatal(err)
+	}
+}

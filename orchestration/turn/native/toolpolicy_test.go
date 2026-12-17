@@ -123,12 +123,14 @@ func TestACallToAToolThePolicyHidesFailsAndAsksNoOne(t *testing.T) {
 
 // A discovered tool that needs approval parks the turn. The continuation
 // runs in a runner whose policy knows nothing of the search, as the next
-// turn's runner does, and still offers and runs the approved call.
+// turn's runner does, and still runs the approved call. Later live requests
+// use the new policy rather than keeping the recorded discovery.
 func TestAContinuationRunsTheApprovedCallOfADiscoveredTool(t *testing.T) {
 	t.Parallel()
 	f := newPolicyFixture([]string{"deploy"},
 		agenttest.ToolCallResponse("s1", selector.ToolSearchName, map[string]any{"query": "deploy"}),
 		agenttest.ToolCallResponse("d1", "deploy", map[string]any{}),
+		agenttest.ToolCallResponse("d2", "deploy", map[string]any{}),
 		agenttest.TextResponse("Deployed."))
 	res := runTurn(t, f.runner(t), native.Turn{Text: "ship it", Park: true, Accounting: "r/a1"})
 	if res.Parked == nil {
@@ -145,8 +147,19 @@ func TestAContinuationRunsTheApprovedCallOfADiscoveredTool(t *testing.T) {
 		t.Fatalf("Result = %+v with deploy run %d times; want the approved call run once and the answer", res, f.deploy.CallCount())
 	}
 	calls := f.model.Requests()
-	if got := toolNamesOf(calls[len(calls)-1]); !slices.Contains(got, "deploy") {
-		t.Errorf("the continuation offered %v, want the parked batch's deploy", got)
+	if len(calls) != 4 {
+		t.Fatalf("the model was called %d times, want two calls before parking and two after replay", len(calls))
+	}
+	for i := 2; i < len(calls); i++ {
+		if got := toolNamesOf(calls[i]); !slices.Equal(got, []string{"lookup", selector.ToolSearchName}) {
+			t.Errorf("live continuation step %d offered %v, want only the new policy's tools", i+1, got)
+		}
+	}
+	if got := resultOf(calls[2].Messages, "d1"); !strings.Contains(got, "deployed") {
+		t.Errorf("the replayed approved call answered %q, want deployed", got)
+	}
+	if got := resultOf(calls[3].Messages, "d2"); !strings.Contains(got, "tool not found: deploy") {
+		t.Errorf("the new call to the undiscovered tool answered %q, want tool not found", got)
 	}
 }
 

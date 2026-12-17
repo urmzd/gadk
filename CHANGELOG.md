@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 0.87.0 -->
+## 0.87.0 (2026-12-17)
+
+### Features
+
+- preserve tool schema catalogs for recorded replay (#294) ([ca9da15](https://github.com/urmzd/humagen-sdk/commit/ca9da15c7a628e0f928a81487ceacf47db10c98b))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.86.2...v0.87.0)
+
+
 <!-- sr:release 0.86.2 -->
 ## 0.86.2 (2026-12-17)
 

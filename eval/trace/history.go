@@ -100,6 +100,7 @@ func (c Case) Fork(at int, result, failure string) (Case, error) {
 		return Case{}, err
 	}
 	t := *c.Trace
+	t.ToolCatalog = t.ToolCatalog.Clone()
 	t.Fixtures = nil
 	t.Tools = prefix.Calls
 	step := &t.Tools[at-1]

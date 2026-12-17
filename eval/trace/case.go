@@ -13,7 +13,13 @@
 //
 // A replay tool is not the original tool. Replay replaces its description and
 // infers its parameter schema from the recorded arguments, with no required
-// parameter. A replay tool never asks a person for approval.
+// parameter. Hosts that know the agent's full tool catalog can supply its
+// definitions (not the tools themselves) via RuntimeWithDefinitions instead.
+// A host can also seal a versioned ToolCatalogSnapshot on a Trace. Runtime
+// checks its digest and uses the retained catalog instead of inferring tool
+// schemas. The evaluated definition's grants still select the tools. The
+// host must check the retained policy version before applying its policy.
+// A replay tool never asks a person for approval.
 //
 // # What a case does not carry
 //

@@ -1,5 +1,15 @@
 # Changelog
 
+<!-- sr:release 0.86.2 -->
+## 0.86.2 (2026-12-17)
+
+### Bug Fixes
+
+- **selector**: bound deferred discovery windows and parked replay (#293) ([5b21c89](https://github.com/urmzd/humagen-sdk/commit/5b21c896f7983d87e0d729ece1a8ded58e6be567))
+
+[Full Changelog](https://github.com/urmzd/humagen-sdk/compare/v0.86.1...v0.86.2)
+
+
 <!-- sr:release 0.86.1 -->
 ## 0.86.1 (2026-12-17)
 
